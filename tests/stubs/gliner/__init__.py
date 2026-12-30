@@ -43,4 +43,8 @@ class GLiNER:
         if "CREDIT_CARD" in labels and "70 123 456\n81 126 541" in text:
             start = text.find("70 123 456\n81 126 541")
             out.append({"start": start, "end": start + 21, "label": "CREDIT_CARD", "score": 0.8, "text": ""})
+        # The real model also takes a bare balance for an ID number.
+        if "passport number" in labels and "151 249 997" in text:
+            start = text.find("151 249 997")
+            out.append({"start": start, "end": start + 11, "label": "passport number", "score": 0.48, "text": ""})
         return out

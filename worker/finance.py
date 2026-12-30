@@ -360,6 +360,19 @@ def is_amount_cells(text, result):
     return len(lines) > 1 and all(_CELL_AMOUNT.fullmatch(ln) for ln in lines)
 
 
+_AMOUNT_WORD_BEFORE = re.compile(
+    r"(?i)(?<![^\W_])(?:balance|total|subtotal|amount|sum|budget|fee|fees|price|cost|salary|paid|"
+    r"(?:ال)?رصيد|(?:ال)?مبلغ|(?:ال)?مجموع|(?:ال)?ميزانية)(?:[ \t]+(?:is|was|of|due))?[ \t]*[:=]?[ \t]*$"
+)
+_PLAIN_NUMBER = re.compile(r"[1-9]\d{0,2}(?:[ ,]\d{3})+|[1-9]\d{0,11}")
+
+
+def follows_amount_word(text, start, end):
+    """"balance 151 249 997": money, even with no currency. The word must stand right before it."""
+    return bool(_PLAIN_NUMBER.fullmatch(text[start:end].strip())
+                and _AMOUNT_WORD_BEFORE.search(text[max(0, start - 30):start]))
+
+
 _PHONE_LABEL_BEFORE = re.compile(
     r"(?i)(?<![^\W_])(?:phone|mobile|mob|tel|telephone|whatsapp|cell|fax|هاتف|موبايل|واتساب|تلفون)\.?(?:[ \t]*(?:no|number|رقم))?[ \t]*[:.#-]?[ \t]*$"
 )
