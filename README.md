@@ -47,7 +47,7 @@ Example: `bash setup.sh --ocr`. Models download once during setup and then load 
 1. In a new chat, ask Claude to **"open the redaction panel"**.
 2. Paste text or drop a file (PDF, Word, PowerPoint, Excel or text, up to 10 MB). Never drag files into the chat box itself.
 3. Optionally, under **What to hide**, add words to always hide, switch on places/dates/links, remove pictures from PDFs and Word files, or **flatten PDF pages** into pictures for the safest output.
-4. Press **Redact**, then **Review what's hidden**: untick false hits, add misses, and press **Apply changes**. Sending is blocked until you do. What you untick stays visible in that item only: the next one hides it again. Words you add stay hidden in every item until **Forget all**.
+4. Press **Redact**, then **Review what's hidden**: untick false hits, add misses, and press **Apply changes**. Sending is blocked until you do. If you edited the result by hand, applying starts again from the original, so the panel asks first. What you untick stays visible in that item only: the next one hides it again. Words you add stay hidden in every item until **Forget all**.
 5. Check the result and press **Send to chat** (or **Send redacted PDF / Word file to chat**). **Save redacted copy** keeps the redacted file in `Documents/LLM-Redact`.
 6. Paste Claude's reply into **Restore Claude's reply** to see the real names.
 

@@ -263,6 +263,20 @@ async function main() {
   check("review: changing the always-hide words blocks sending until applied", await isOff("#send"));
   await apply();
   check("review: the new always-hide word is hidden", !(await maskedText()).includes("owes"), await maskedText());
+  await redactText("Red Kite and Blue Lantern with Sara Khoury.");
+  await f.locator("#masked").fill((await maskedText()).replace("Red Kite", "[gone]"));
+  await f.locator("#addTerm").fill("Blue Lantern");
+  await f.locator("#apply").click();
+  check("hand edits: Apply warns first and keeps them", (await maskedText()).includes("[gone]") && /deleted comes back/.test(await f.locator("#sendMsg").textContent()) && await isOff("#send"));
+  await f.locator("#addTerm").fill("Red Kite");
+  await f.locator("#addBtn").click();
+  await f.locator("#addTerm").fill("Blue Lantern");
+  await apply();
+  check("hand edits: the second click applies, hides the added words and says the edits are gone",
+    /^<CUSTOM_\d+> and <CUSTOM_\d+> with <PERSON_\d+>\.$/.test(await maskedText()) && /discarded/.test(await f.locator("#sendMsg").textContent()), await maskedText());
+  await f.locator("#masked").fill("edited again");
+  await f.locator("#redact").click();
+  check("hand edits: Redact on the same text warns too", (await maskedText()) === "edited again" && /again/.test(await f.locator("#redact").textContent()));
   const tryFile = async (name, data) => {
     await f.locator("#picker").setInputFiles({ name, mimeType: "application/octet-stream", buffer: Buffer.from(data) });
     await f.locator("#fileRow.show").waitFor();

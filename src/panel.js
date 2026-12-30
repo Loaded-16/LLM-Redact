@@ -43,6 +43,8 @@ let lastInput = null; // what was redacted last, so the review can re-run it
 // keep: unticked, visible in the current item only. add: extra words to hide, for every item.
 const review = { keep: new Set(), add: new Set() };
 let dirty = false; // review or settings changed since the result on screen was made
+let shown = ""; // the result as it came back, to notice edits made by hand
+let discardOk = false; // the user confirmed losing those edits
 let busy = false; // a redaction or a send is running
 let sendOk = false; // the result on screen passed its checks
 let pdf = null; // { doc_id, name, pages, verified, page }
@@ -188,12 +190,34 @@ function markChanged() {
   refreshActions();
 }
 
+// A new run rebuilds the result from the original, so what was deleted by hand
+// comes back. Ask for a second click before that happens.
+function handEdited() {
+  return !!lastInput && !$("textBox").classList.contains("hidden") && $("masked").value !== shown;
+}
+
+function confirmDiscard(button, msgId) {
+  if (!handEdited() || discardOk) return true;
+  discardOk = true;
+  $(button).textContent = "Click again to discard my edits";
+  setMsg(msgId, "You edited the result by hand. Running again starts from the original, so anything you deleted comes back. " +
+    'To keep it hidden, add it under "Hide something it missed" first.', "err");
+  return false;
+}
+
+function resetDiscard() {
+  discardOk = false;
+  $("apply").textContent = "Apply changes";
+  $("redact").textContent = "Redact";
+}
+
 const sameWord = (a, b) => a.toLowerCase() === b.toLowerCase();
 
 // Take the previous item off the screen, so it can't be sent by mistake for the new one.
 function clearResult() {
   lastInput = pdf = docx = null;
   sendOk = dirty = false;
+  shown = "";
   $("masked").value = $("docText").value = "";
   $("pageImg").removeAttribute("src");
   $("reviewStep").classList.add("hidden");
@@ -203,6 +227,8 @@ function clearResult() {
 async function redactNew() {
   if (busy) return;
   const input = file ? { file } : { text: $("input").value };
+  const same = lastInput && (file ? lastInput.file === file : lastInput.text === input.text);
+  if (same && !confirmDiscard("redact", "redactMsg")) return;
   if ($("addTerm").value.trim()) addMissed();
   clearResult();
   review.keep.clear();
@@ -210,6 +236,8 @@ async function redactNew() {
 }
 
 async function redact(input) {
+  const discarded = discardOk && handEdited();
+  resetDiscard();
   busy = true;
   refreshActions();
   $("redact").disabled = true;
@@ -245,6 +273,7 @@ async function redact(input) {
     dirty = false;
 
     $("masked").value = r.masked;
+    shown = $("masked").value;
     renderReview(r.detections || []);
     const chips = $("chips");
     chips.innerHTML = "";
@@ -265,7 +294,7 @@ async function redact(input) {
     showDocx(r.docx || null, r.text_ok !== false);
     $("reviewStep").classList.remove("hidden");
     setMsg("redactMsg", `Done. ${r.total} item${r.total === 1 ? "" : "s"} hidden from ${r.source}.`, "ok");
-    setMsg("sendMsg", "");
+    setMsg("sendMsg", discarded ? "Your edits by hand were discarded. Check the result again before you send it." : "", discarded ? "err" : "");
     refreshHeld();
     $("masked").focus();
   } catch (e) {
@@ -351,6 +380,7 @@ function addMissed() {
 
 async function applyReview() {
   if (!lastInput || busy) return;
+  if (!confirmDiscard("apply", "sendMsg")) return;
   if ($("addTerm").value.trim()) addMissed(); // typed, but Add wasn't pressed
   await redact(lastInput); // the item on screen, even if another one is already waiting in step 1
 }
@@ -557,6 +587,8 @@ function wire() {
     $(id).addEventListener("input", () => { if (lastInput) markChanged(); });
   }
   $("addTerm").addEventListener("input", refreshActions);
+  // Another edit after the warning asks again.
+  $("masked").addEventListener("input", resetDiscard);
   $("send").addEventListener("click", () => send(false));
   $("saveCopy").addEventListener("click", saveCopy);
   $("sendText").addEventListener("click", () => send(true));
