@@ -15,6 +15,7 @@ Bank documents are full of numbers. The rules here are deliberately explicit:
 """
 
 import re
+import unicodedata
 
 from presidio_analyzer import EntityRecognizer, RecognizerResult
 
@@ -24,9 +25,21 @@ _SPACES = dict.fromkeys(map(ord, "               �
 _INVISIBLE = dict.fromkeys(map(ord, "​‌‍⁠﻿­‎‏‪‫‬‭‮"), None)
 
 
+# PDFs often store Arabic as ready-drawn letter shapes and "fi" as one glyph.
+# They look the same but match nothing, so turn them back into plain letters.
+_SHAPES = re.compile(r"[\ufb00-\ufb06\ufb50-\ufdff\ufe70-\ufefc]+")
+_ASCII_DIGITS = {base + i: str(i) for base in (0x0660, 0x06F0) for i in range(10)}
+
+
 def normalize_text(text):
-    """Make odd spaces ordinary and drop invisible characters."""
-    return text.translate(_SPACES).translate(_INVISIBLE)
+    """Ordinary spaces and letters, no invisible characters."""
+    text = text.translate(_SPACES).translate(_INVISIBLE)
+    return _SHAPES.sub(lambda m: unicodedata.normalize("NFKC", m.group(0)), text)
+
+
+def ascii_digits(text):
+    """Arabic digits as 0-9, one for one, so every number rule applies to them."""
+    return text.translate(_ASCII_DIGITS)
 
 
 IBAN_LENGTHS = {
@@ -126,7 +139,7 @@ class FlexIbanRecognizer(EntityRecognizer):
 
 _NUM = r"(?:[A-Za-z]{2,4}[ -]?)?\d(?:[ -]?\d){5,29}"
 _LABEL = (
-    r"(?:account|acct|acc|a/c|iban|beneficiary|customer|client|cif|rib|swift|bic|حساب|الحساب)"
+    r"(?:account|acct\.?|acc\.?|a/c|iban|beneficiary|customer|client|cif|rib|swift|bic|حساب|الحساب)"
     r"(?:[ \t]*(?:no|nb|nr|num|number|id|code|#|رقم))?\.?"
 )
 _ACCOUNT_INLINE = re.compile(rf"(?i)(?<![^\W_]){_LABEL}[ \t]*[:#\-]?[ \t]*(?P<num>{_NUM})(?![^\W_])(?![.,]\d)")
@@ -213,6 +226,147 @@ class LongDigitsRecognizer(EntityRecognizer):
                     continue
             out.append(RecognizerResult("LONG_NUMBER", m.start(), m.end(), 0.5))
         return out
+
+
+# "Passport No: RL1234567", "National ID 12345678": the label makes it an ID.
+_ID_VALUE = r"(?:[A-Za-z]{1,3}[ -]?)?\d(?:[ -]?\d){4,19}"
+_ID_NAMES = (
+    r"passport|national[ \t]+id|id[ \t]+card|identity[ \t]+card|civil[ \t]+id|emirates[ \t]+id|iqama|"
+    r"residen(?:ce|cy)(?:[ \t]+(?:permit|card))?|driv(?:ing|er'?s)[ \t]+licen[cs]e|social[ \t]+security|nssf|ssn|"
+    r"جواز(?:[ \t]+(?:ال)?سفر)?|(?:ال)?هوية|(?:ال)?إقامة|(?:ال)?اقامة"
+)
+_ID_NO = r"(?:[ \t]*(?:no|nb|nr|num|number|id|#|رقم))?\.?"
+_LABELLED_ID = re.compile(
+    rf"(?i)(?<![^\W_])(?:{_ID_NAMES}){_ID_NO}[ \t]*(?:[:#\-]|is)?[ \t]*\n?[ \t]*(?P<num>{_ID_VALUE})(?![^\W_])(?![.,/]\d)"
+)
+
+
+class LabelledIdRecognizer(EntityRecognizer):
+    """Passport, national ID, residency and licence numbers after their label."""
+
+    def __init__(self):
+        super().__init__(supported_entities=["LONG_NUMBER"], name="LabelledIdRecognizer", supported_language="en")
+
+    def load(self):
+        pass
+
+    def analyze(self, text, entities, nlp_artifacts=None):
+        if "LONG_NUMBER" not in entities:
+            return []
+        return [RecognizerResult("LONG_NUMBER", m.start("num"), m.end("num"), 0.85) for m in _LABELLED_ID.finditer(text)]
+
+
+_NO = r"(?:[ ]*(?:no|nb|nr|num|number|id|#)\.?)?"
+_COLUMNS = [
+    ("BANK_ACCOUNT", re.compile(rf"(?i)(?:bank[ ]+)?(?:account|acct\.?|acc\.?|a/c|rib){_NO}|(?:رقم[ ]+)?(?:ال)?حساب")),
+    ("PHONE_NUMBER", re.compile(rf"(?i)(?:phone|mobile|mob\.?|tel\.?|telephone|whatsapp|cell|contact){_NO}|(?:رقم[ ]+)?(?:ال)?(?:هاتف|موبايل|واتساب)")),
+    ("LONG_NUMBER", re.compile(rf"(?i)(?:{_ID_NAMES}|(?:customer|client)[ ]+(?:id|no|number)|cif|id[ ]+(?:no|number)){_NO}")),
+]
+_COLUMN_VALUE = re.compile(r"(?:[A-Za-z]{1,4}[ -]?)?[+(]?\d(?:[ ()./-]{0,2}\d){4,29}")
+_DELIMITERS = (" | ", "\t", ";", ",")
+
+
+class TableColumnRecognizer(EntityRecognizer):
+    """Numbers in a column headed "Account No", "Phone", "Passport"...
+
+    For tables that reach us as lines of cells (Excel, Word tables, CSV, text
+    pasted from a spreadsheet). A header holds until the number of cells changes.
+    """
+
+    def __init__(self):
+        super().__init__(supported_entities=["BANK_ACCOUNT", "PHONE_NUMBER", "LONG_NUMBER"],
+                         name="TableColumnRecognizer", supported_language="en")
+
+    def load(self):
+        pass
+
+    def analyze(self, text, entities, nlp_artifacts=None):
+        out = []
+        columns, count, delim, pos = {}, 0, None, 0
+        for line in text.split("\n"):
+            start, pos = pos, pos + len(line) + 1
+            header = self._header(line)
+            if header:
+                delim, count, columns = header
+                continue
+            if not columns or not line.strip():
+                continue
+            cells = line.split(delim)
+            if len(cells) != count:
+                columns = {}
+                continue
+            at = start
+            for i, cell in enumerate(cells):
+                value = cell.strip().strip('"')
+                if i in columns and columns[i] in entities and _COLUMN_VALUE.fullmatch(value):
+                    s = at + cell.index(value)
+                    # Above the generic number rules, below a checked card or IBAN.
+                    out.append(RecognizerResult(columns[i], s, s + len(value), 0.9))
+                at += len(cell) + len(delim)
+        return out
+
+    @staticmethod
+    def _header(line):
+        for delim in _DELIMITERS:
+            cells = [c.strip().strip('"').strip() for c in line.split(delim)]
+            if len(cells) < 2:
+                continue
+            found = {i: t for i, c in enumerate(cells) for t, rx in _COLUMNS if rx.fullmatch(c)}
+            # A header row holds labels only, never numbers.
+            if found and not any(re.search(r"\d{4}", c) for c in cells):
+                return delim, len(cells), found
+        return None
+
+
+_WRAPPED_CARD = re.compile(r"(?<![\w-])[3-6]\d{3}(?:[ -]?\n?[ \t]*\d{4}){3}(?![\w-])")
+
+
+class WrappedCardRecognizer(EntityRecognizer):
+    """A card number in groups of four broken over two lines.
+
+    Groups of four plus the card checksum keep this away from amounts, which
+    are grouped in threes.
+    """
+
+    def __init__(self):
+        super().__init__(supported_entities=["CREDIT_CARD"], name="WrappedCardRecognizer", supported_language="en")
+
+    def load(self):
+        pass
+
+    def analyze(self, text, entities, nlp_artifacts=None):
+        if "CREDIT_CARD" not in entities:
+            return []
+        out = []
+        for m in _WRAPPED_CARD.finditer(text):
+            digits = [int(c) for c in m.group(0) if c.isdigit()]
+            total = sum(digits[-1::-2]) + sum(sum(divmod(2 * d, 10)) for d in digits[-2::-2])
+            if m.group(0).count("\n") == 1 and total % 10 == 0:
+                out.append(RecognizerResult("CREDIT_CARD", m.start(), m.end(), 1.0))
+        return out
+
+
+_CELL_AMOUNT = re.compile(r"[-+(]?(?:[1-9]\d{0,2}(?:[ ,]\d{3})+|\d{1,3}(?:[ ,]?\d{3})*[.,]\d{1,2}|[1-9]\d{0,8})\)?")
+
+
+def is_amount_cells(text, result):
+    """A number match that runs over a line break and is really two or more amounts.
+
+    "70 123 456" above "81 126 541" are two table cells, not one long number.
+    """
+    if result.entity_type not in ("CREDIT_CARD", "PHONE_NUMBER", "LB_PHONE", "LONG_NUMBER", "BANK_ACCOUNT"):
+        return False
+    lines = [ln.strip() for ln in text[result.start:result.end].split("\n") if ln.strip()]
+    return len(lines) > 1 and all(_CELL_AMOUNT.fullmatch(ln) for ln in lines)
+
+
+_PHONE_LABEL_BEFORE = re.compile(
+    r"(?i)(?<![^\W_])(?:phone|mobile|mob|tel|telephone|whatsapp|cell|fax|هاتف|موبايل|واتساب|تلفون)\.?(?:[ \t]*(?:no|number|رقم))?[ \t]*[:.#-]?[ \t]*$"
+)
+
+
+def follows_phone_label(text, start):
+    return bool(_PHONE_LABEL_BEFORE.search(text[max(0, start - 25):start]))
 
 
 _PHONE_LABEL_LINE = re.compile(r"(?i)(?:phone|mobile|mob|tel|whatsapp|cell|contact|fax|هاتف|موبايل|واتساب|تلفون)\W{0,3}$")

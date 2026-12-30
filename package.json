@@ -4,7 +4,7 @@
   "description": "Local Presidio redaction panel for Claude Desktop (MCP App)",
   "scripts": {
     "build": "node scripts/build.mjs",
-    "test:worker": ".venv/bin/python tests/test_worker.py",
+    "test:worker": ".venv/bin/python tests/test_worker.py && .venv/bin/python tests/test_audit.py",
     "test:server": "node tests/test_server.mjs",
     "test:ui": "node tests/test_ui.mjs"
   },

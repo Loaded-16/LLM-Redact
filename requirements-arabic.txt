@@ -1,2 +1,3 @@
-torch>=2.2
+# GLiNER 0.2.30 needs torch.jit.script, which PyTorch 2.16 removed.
+torch>=2.2,<2.16
 transformers>=4.40,<6

@@ -49,14 +49,28 @@ GLINER_LABELS = {
 }
 
 
+def _gliner_recognizer():
+    from presidio_analyzer.predefined_recognizers import GLiNERRecognizer
+
+    class NamedLabelsOnly(GLiNERRecognizer):
+        """Presidio asks the model for every requested type, adding raw labels
+        such as "CREDIT_CARD" or "LB_PHONE" that have no checksum behind them
+        (two neighbouring amounts came back as a card). Those types have their
+        own checked rules, so the model only gets the labels listed above."""
+
+        def analyze(self, text, entities, nlp_artifacts=None):
+            wanted = [e for e in entities if e in GLINER_LABELS.values()]
+            return super().analyze(text, wanted, nlp_artifacts) if wanted else []
+
+    return NamedLabelsOnly
+
+
 def add_gliner(analyzer):
     """Swap spaCy's name finder for GLiNER. Returns True when active."""
     if os.environ.get("REDACTOR_NER", "").lower() != "gliner":
         return False
     try:
-        from presidio_analyzer.predefined_recognizers import GLiNERRecognizer
-
-        rec = GLiNERRecognizer(
+        rec = _gliner_recognizer()(
             model_name=GLINER_MODEL,
             entity_mapping=GLINER_LABELS,
             flat_ner=False,
