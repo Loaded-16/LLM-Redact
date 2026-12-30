@@ -13,6 +13,8 @@ import re
 
 import pymupdf
 
+from errors import SafeError
+
 FILL = (0.92, 0.92, 0.92)
 TEXT_COLOR = (0.25, 0.25, 0.25)
 
@@ -123,7 +125,7 @@ def clear_ocr_cache():
 
 
 def _need_ocr_error():
-    return ValueError(
+    return SafeError(
         "This PDF is scanned (its pages are pictures of text). Install the OCR add-on to redact it: "
         "run  bash setup.sh --ocr  in the redactor folder, then restart Claude Desktop."
     )
@@ -134,7 +136,7 @@ def page_texts(data):
     digest = hashlib.sha256(data).hexdigest()
     with pymupdf.open(stream=data, filetype="pdf") as doc:
         if doc.needs_pass:
-            raise ValueError("This PDF is password protected. Remove the password and try again.")
+            raise SafeError("This PDF is password protected. Remove the password and try again.")
         out = []
         for i, page in enumerate(doc):
             if is_scanned(page):
@@ -396,6 +398,6 @@ def render_page(pdf_bytes, page_number, dpi=110):
     """PNG of one page of an already redacted PDF (1-based page number)."""
     with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
         if not 1 <= page_number <= doc.page_count:
-            raise ValueError(f"Page {page_number} does not exist (the document has {doc.page_count}).")
+            raise SafeError(f"Page {page_number} does not exist (the document has {doc.page_count}).")
         page = doc[page_number - 1]
         return page.get_pixmap(dpi=dpi).tobytes("png"), page.get_text("text")

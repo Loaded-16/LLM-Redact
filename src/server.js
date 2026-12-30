@@ -49,7 +49,7 @@ class Worker {
   start() {
     const python = findPython();
     const script = path.join(ROOT, "worker", "worker.py");
-    log(`starting worker: ${python} ${script}`);
+    log("starting worker");
     this.proc = spawn(python, [script], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
     let buffer = "";
     let resolveReady;
@@ -88,12 +88,12 @@ class Worker {
       }
     });
     // Writing to a worker that has just died must not take the server down too.
-    this.proc.stdin.on("error", (err) => log(`could not reach the worker: ${err.message}`));
+    this.proc.stdin.on("error", (err) => log(`could not reach the worker: ${err.code ?? "closed"}`));
     // Worker logs go to our stderr (Claude Desktop's MCP log), never to stdout.
     this.proc.stderr.on("data", (d) => process.stderr.write(d));
     this.proc.on("error", (err) => {
-      log(`could not start worker: ${err.message}`);
-      rejectReady(new Error(`Could not start Python (${python}). Run the setup script first.`));
+      log(`could not start worker: ${err.code ?? "unknown error"}`);
+      rejectReady(new Error(`Could not start Python. Run the setup script first.`));
     });
     this.proc.on("exit", (code) => {
       log(`worker exited (${code})`);
@@ -130,7 +130,7 @@ class Worker {
 
 function loadPanelHtml() {
   const file = path.join(ROOT, "dist", "panel.html");
-  if (!existsSync(file)) throw new Error(`Panel not built: ${file}`);
+  if (!existsSync(file)) throw new Error("Panel not built. Run the setup script again.");
   return readFileSync(file, "utf8");
 }
 
@@ -312,27 +312,85 @@ export function createServer(worker) {
     },
   );
 
-  // Visible to Claude: reads a document the user already redacted in the panel.
-  // Only redacted copies exist in memory, so this can never return an original.
+  // The panel calls this when the user presses Send. Until then Claude's reading
+  // tool refuses the document, even with the right id.
+  registerAppTool(
+    server,
+    "mark_document_sent",
+    {
+      title: "Allow Claude to read a document",
+      description: "Panel-only. Records that the user pressed Send for a redacted document.",
+      inputSchema: { doc_id: z.string(), sent: z.boolean().optional() },
+      _meta: appOnly,
+    },
+    async ({ doc_id, sent = true }) => {
+      try {
+        const r = await worker.request("doc_sent", { doc_id, sent });
+        return { content: [{ type: "text", text: "Recorded." }], structuredContent: r };
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  registerAppTool(
+    server,
+    "save_redacted_copy",
+    {
+      title: "Save the redacted copy",
+      description: "Panel-only. Saves a redacted document on the user's computer.",
+      inputSchema: { doc_id: z.string() },
+      _meta: appOnly,
+    },
+    async ({ doc_id }) => {
+      try {
+        const r = await worker.request("doc_save", { doc_id });
+        // The path holds the user's name: structuredContent (panel) only.
+        return { content: [{ type: "text", text: "Saved." }], structuredContent: r };
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  // Visible to Claude: reads a document the user redacted and sent from the panel.
+  // Only redacted copies are ever stored, so this can never return an original.
   server.registerTool(
     "read_redacted_document",
     {
       title: "Read a redacted document",
       description:
-        "Reads a PDF that the user redacted in the private redaction panel, given the document id " +
-        "they sent (it looks like doc_xxxxxxxxxxxx). Returns each page as an image, so you can see " +
-        "the layout, plus the page's redacted text. Hidden details appear as placeholders such as " +
-        "<PERSON_1>: keep them exactly as written and never guess what they stand for. Read up to " +
-        "8 pages per call; use start_page for longer documents.",
+        "Reads a PDF or Word file that the user redacted in the private redaction panel and sent, given " +
+        "the document id they sent (it looks like doc_xxxxxxxxxxxx). A PDF comes back as page images plus " +
+        "redacted text, up to 8 pages per call (start_page for the rest). A Word file comes back as " +
+        "numbered paragraphs such as [12], with tracked changes and comments spelled out (start_paragraph " +
+        "for the rest). Hidden details appear as placeholders such as <PERSON_1>: keep them exactly as " +
+        "written and never guess what they stand for.",
       inputSchema: {
         doc_id: z.string().describe("The document id from the user's message"),
-        start_page: z.number().int().min(1).optional().describe("First page to read (default 1)"),
-        max_pages: z.number().int().min(1).max(8).optional().describe("Pages to read (default 8)"),
+        start_page: z.number().int().min(1).optional().describe("PDF: first page to read (default 1)"),
+        max_pages: z.number().int().min(1).max(8).optional().describe("PDF: pages to read (default 8)"),
+        start_paragraph: z.number().int().min(1).optional().describe("Word: first paragraph number to read (default 1)"),
       },
     },
-    async ({ doc_id, start_page = 1, max_pages = 8 }) => {
+    async ({ doc_id, start_page = 1, max_pages = 8, start_paragraph = 1 }) => {
       try {
         const info = await worker.request("doc_info", { doc_id, require_verified: true });
+        if (info.kind === "docx") {
+          const r = await worker.request("doc_text", { doc_id, start: start_paragraph, require_verified: true });
+          return {
+            content: [
+              {
+                type: "text",
+                text:
+                  `"${r.name}", a Word file redacted on the user's computer. <TYPE_n> placeholders mark hidden ` +
+                  "details. Each line starts with its paragraph number; pictures are not included." +
+                  (r.next ? ` Call again with start_paragraph=${r.next} for the rest.` : ""),
+              },
+              { type: "text", text: r.text || "(no paragraphs from there on)" },
+            ],
+          };
+        }
         const last = Math.min(info.pages, start_page + max_pages - 1);
         if (start_page > info.pages) throw new Error(`The document has ${info.pages} page(s).`);
         const content = [

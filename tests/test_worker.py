@@ -15,6 +15,7 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.environ["REDACTOR_STORE"] = tempfile.mkdtemp(prefix="redactor-store-")
+os.environ["REDACTOR_STATE"] = tempfile.mkdtemp(prefix="redactor-state-")
 WORKER = os.path.join(ROOT, "worker", "worker.py")
 
 # Wrapper that blocks and logs any network connection attempt, then runs the worker.
@@ -40,6 +41,13 @@ def check(name, cond, detail=""):
     print(("PASS " if cond else "FAIL ") + name + ("" if cond else f"  -> {detail}"))
 
 
+def restart_numbers():
+    """Numbers carry on after a reset in real use (see test_docx.py); most tests here count from 1."""
+    path = os.path.join(os.environ["REDACTOR_STATE"], "counters.json")
+    if os.path.exists(path):
+        os.remove(path)
+
+
 class Worker:
     def __init__(self):
         self.err = tempfile.TemporaryFile(mode="w+")
@@ -53,6 +61,8 @@ class Worker:
         self.n = 0
 
     def call(self, op, **kw):
+        if op == "reset":
+            restart_numbers()
         self.n += 1
         self.p.stdin.write(json.dumps({"id": self.n, "op": op, **kw}) + "\n")
         self.p.stdin.flush()
@@ -338,7 +348,7 @@ def main():
     from make_test_pdf import build_statement
     stmt = os.path.join(tempfile.mkdtemp(), "statement.pdf")
     build_statement(stmt)
-    wk.op_reset({})
+    restart_numbers(); wk.op_reset({})
     res = wk.op_redact({"file_name": "statement.pdf", "file_b64": b64(open(stmt, "rb").read())})
     sdoc = wk.DOCS.get(res["pdf"]["doc_id"])
     layer = " ".join(p.get_text() for p in pymupdf.open(stream=sdoc["pdf"], filetype="pdf"))
@@ -367,8 +377,8 @@ def main():
     try:
         wk.op_doc_page({"doc_id": res["pdf"]["doc_id"], "page": 1, "require_verified": True})
         blocked = False
-    except ValueError:
-        blocked = True
+    except ValueError as e:
+        blocked = "did not pass" in str(e)
     check("a document that fails the check can't be read by Claude", blocked)
     check("...but the panel can still preview it", bool(wk.op_doc_page({"doc_id": res["pdf"]["doc_id"], "page": 1})["png_b64"]))
 
@@ -408,7 +418,7 @@ def main():
     check("review: Forget all clears the kept list", "Rami" not in r["masked"])
 
     # --- flatten: the file keeps no text layer ---
-    wk.op_reset({})
+    restart_numbers(); wk.op_reset({})
     res = wk.op_redact({"file_name": "brief.pdf", "file_b64": b64(open(src, "rb").read()), "flatten": True})
     fdoc = wk.DOCS.get(res["pdf"]["doc_id"])
     flat = pymupdf.open(stream=fdoc["pdf"], filetype="pdf")
@@ -426,7 +436,7 @@ def main():
             pg = scan.new_page(width=p.rect.width, height=p.rect.height)
             pg.insert_image(pg.rect, stream=p.get_pixmap(dpi=150).tobytes("png"))
         scan.save(scan_path)
-        wk.op_reset({})
+        restart_numbers(); wk.op_reset({})
         res = wk.op_redact({"file_name": "scan.pdf", "file_b64": b64(open(scan_path, "rb").read())})
         sdoc = wk.DOCS.get(res["pdf"]["doc_id"])
         check("ocr: scanned PDF redacted and verified", res["pdf"]["verified"] and res["pdf"]["ocr_pages"] == 1, res["pdf"])
@@ -463,6 +473,7 @@ def main():
 
     # GLiNER with a stand-in model, in a fresh engine
     env = dict(os.environ, REDACTOR_NER="gliner", PYTHONPATH=os.path.join(ROOT, "tests", "stubs"))
+    restart_numbers()
     probe = subprocess.run([sys.executable, "-c", (
         "import sys, io, contextlib, json; sys.path.insert(0, 'worker')\n"
         "with contextlib.redirect_stdout(io.StringIO()):\n    import worker\n"

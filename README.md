@@ -1,6 +1,6 @@
 # LLM-Redact: private redaction for Claude Desktop
 
-A redaction panel inside your Claude Desktop chat. Paste text or drop a file, and it's redacted on your Mac with [Microsoft Presidio](https://microsoft.github.io/presidio/) before anything reaches Claude. PDFs are redacted in place, keeping their layout. Claude's replies can be turned back into real names inside the panel, without that ever going back to Claude.
+A redaction panel inside your Claude Desktop chat. Paste text or drop a file, and it's redacted on your Mac with [Microsoft Presidio](https://microsoft.github.io/presidio/) before anything reaches Claude. PDFs and Word files are redacted in place, keeping their layout. Claude's replies can be turned back into real names inside the panel, without that ever going back to Claude.
 
 Tuned for Lebanese and Gulf work: Lebanese and Arab names, Lebanese and Gulf phone formats, IBANs in any spelling, and LBP/USD amounts left readable.
 
@@ -8,8 +8,8 @@ Tuned for Lebanese and Gulf work: Lebanese and Arab names, Lebanese and Gulf pho
 
 ![How LLM-Redact works: your document is redacted on your Mac, Claude sees only placeholders, and its reply is restored locally](docs/how-it-works.svg)
 
-- Claude sees only placeholders like `<PERSON_1>` and `<IBAN_CODE_1>`. The codebook stays in memory on your Mac.
-- Claude can call only two tools: one opens the panel, one reads a PDF you already redacted. Redacting and restoring are panel-only.
+- Claude sees only placeholders like `<PERSON_1>` and `<IBAN_CODE_1>`. The codebook stays in memory on your Mac. The real file name is never sent either: Claude sees "Document 1".
+- Claude can call only two tools: one opens the panel, one reads a PDF or Word file that passed the check and that you sent. Until you press **Send**, it refuses. Redacting and restoring are panel-only.
 - Everything runs locally as a child process of Claude Desktop. No network port is opened and no internet connection is made while redacting.
 
 ## Install
@@ -46,12 +46,19 @@ Example: `bash setup.sh --ocr`. Models download once during setup and then load 
 
 1. In a new chat, ask Claude to **"open the redaction panel"**.
 2. Paste text or drop a file (PDF, Word, PowerPoint, Excel or text, up to 10 MB). Never drag files into the chat box itself.
-3. Optionally, under **What to hide**, add words to always hide, switch on places/dates/links, remove images from PDFs, or **flatten PDF pages** into pictures for the safest output.
+3. Optionally, under **What to hide**, add words to always hide, switch on places/dates/links, remove pictures from PDFs and Word files, or **flatten PDF pages** into pictures for the safest output.
 4. Press **Redact**, then **Review what's hidden**: untick false hits, add misses, and press **Apply changes**.
-5. Check the result and press **Send to chat** (or **Send redacted PDF to chat**).
+5. Check the result and press **Send to chat** (or **Send redacted PDF / Word file to chat**). **Save redacted copy** keeps the redacted file in `Documents/LLM-Redact`.
 6. Paste Claude's reply into **Restore Claude's reply** to see the real names.
 
-The same value keeps the same placeholder until Claude Desktop quits. **Forget all** clears the codebook and cached PDFs.
+The same value keeps the same placeholder until Claude Desktop quits. **Forget all** clears the codebook and cached files. Placeholder numbers are never used twice, not even after a restart, so an old chat can't be restored to the wrong person. Only the counts are saved, in `~/Library/Application Support/LLM-Redact`.
+
+### Word files
+
+- Styles, tables, numbering, headers, footers, notes, comments and tracked changes stay. A name Word has cut into pieces is still found.
+- Claude reads the text as numbered paragraphs, with tracked changes, comments and hidden text spelled out. It doesn't receive the file or its pictures.
+- Always removed: embedded files (the panel lists them), macros, hidden form data, link addresses, document properties, template paths and the file's own name. Author names become "Author 1", "Author 2".
+- After redacting, the file is reopened and every part is searched for every detected value. Any match blocks the file, and only the text version is offered.
 
 ## What it detects
 
@@ -66,9 +73,13 @@ Left alone on purpose: currency amounts, short numbers in table cells, dates, ye
 - Unlabelled account numbers of 10 digits or fewer in a table cell aren't hidden.
 - Text inside images (logos, signatures, screenshots) isn't hidden. Use "Remove photos and images".
 - Text on a PDF layer that is switched off isn't shown to Claude, but stays inside the cached file unless you flatten it.
-- Word, PowerPoint and Excel files come out as text only, without their layout. Comments, charts and SmartArt aren't included.
-- Every redacted PDF is re-read before sending. If a detected value is still readable, only the text version is offered.
-- Redacted PDFs (never originals) are cached in `~/Library/Caches/presidio-redactor` for up to 24 hours.
+- PowerPoint and Excel files come out as text only, without their layout. Comments, charts and SmartArt aren't included.
+- The check finds what was *detected*. A name nobody detected stays, so read the preview.
+- Text inside Word pictures isn't checked. Claude never receives them, but they stay in the saved copy unless you remove them.
+- Automatic clause numbers (1.1, (a)) are drawn by Word and aren't in the text Claude reads.
+- Word's "Strict" format, password-protected files and old `.doc` files can't be redacted in place.
+- Every redacted PDF is re-read before it can be sent. If a detected value is still readable, only the text version is offered.
+- Redacted PDFs and Word files (never originals) are cached in `~/Library/Caches/presidio-redactor` for up to 24 hours.
 - About 100 pages per redaction.
 
 ## Update and remove
@@ -97,7 +108,7 @@ npm run test:server
 npm run test:ui        # needs Chromium; set CHROME_PATH
 ```
 
-The GLiNER and Arabic tests use stand-in models, so no download is needed. Model code lives in `worker/models.py`.
+The Word tests are in `tests/test_docx.py`. The GLiNER and Arabic tests use stand-in models, so no download is needed. Model code lives in `worker/models.py`.
 
 ## Credits and licence
 

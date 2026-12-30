@@ -12,6 +12,7 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.environ["REDACTOR_STORE"] = tempfile.mkdtemp(prefix="redactor-store-")
+os.environ["REDACTOR_STATE"] = tempfile.mkdtemp(prefix="redactor-state-")
 sys.path.insert(0, os.path.join(ROOT, "worker"))
 with contextlib.redirect_stdout(io.StringIO()):
     import worker as wk
@@ -27,13 +28,20 @@ def check(name, cond, detail=""):
     print(("PASS " if cond else "FAIL ") + name + ("" if cond else f"  -> {detail}"))
 
 
-def text(t, **kw):
+def fresh():
+    """Forget everything and count from 1 again (real use never restarts the numbers, see test_docx.py)."""
     wk.op_reset({})
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(os.path.join(os.environ["REDACTOR_STATE"], "counters.json"))
+
+
+def text(t, **kw):
+    fresh()
     return wk.op_redact({"text": t, **kw})["masked"]
 
 
 def file(name, data, **kw):
-    wk.op_reset({})
+    fresh()
     return wk.op_redact({"file_name": name, "file_b64": base64.b64encode(data).decode(), **kw})
 
 
@@ -121,9 +129,17 @@ check("xlsx: account column hidden, fee kept", "<PERSON_1> | <BANK_ACCOUNT_1> | 
 # ---- PDF ----
 BODY = "Meet Rami Haddad today for the project meeting"
 r, doc, out = pdf(lambda d, p: p.insert_text((72, 72), BODY), name="Rami_Haddad contract.pdf")
-check("pdf: file name is redacted too", r["pdf"]["name"] == doc["name"] == "<PERSON_1> contract (redacted).pdf", r["pdf"]["name"])
-r, doc, out = pdf(lambda d, p: p.insert_text((72, 72), BODY), name="Spring_brief v2.pdf")
-check("pdf: harmless file name is kept", doc["name"] == "Spring_brief v2 (redacted).pdf", doc["name"])
+check("pdf: a neutral name instead of the file name", r["pdf"]["name"] == doc["name"] == "Document 1 (redacted).pdf", r["pdf"]["name"])
+r, doc, out = pdf(lambda d, p: p.insert_text((72, 72), BODY), name="Project Cedar acquisition.pdf")
+check("pdf: a deal name in the file name isn't passed on", "Cedar" not in json.dumps({k: v for k, v in doc.items() if k != "pdf"}), doc["name"])
+try:
+    wk.op_doc_info({"doc_id": r["pdf"]["doc_id"], "require_verified": True})
+    early = "readable"
+except ValueError as e:
+    early = str(e)
+check("pdf: Claude can't read it before Send", "not sent" in early, early)
+wk.op_doc_sent({"doc_id": r["pdf"]["doc_id"]})
+check("pdf: Claude can read it after Send", wk.op_doc_info({"doc_id": r["pdf"]["doc_id"], "require_verified": True})["pages"] == 1)
 r, doc, out = pdf(lambda d, p: p.insert_text((100, 500), BODY, rotate=90))
 t = out[0].get_text()
 check("pdf: sideways text leaves no letters behind", re.sub(r"\s+", " ", t.replace("<PERSON_1>", "")).strip() == "Meet today for the project meeting", t)
@@ -178,6 +194,7 @@ check("cache: a copy older than 24 hours is gone", wk.DOCS.get(r["pdf"]["doc_id"
 
 # ---- GLiNER is only asked for the types it is meant for ----
 env = dict(os.environ, REDACTOR_NER="gliner", PYTHONPATH=os.path.join(ROOT, "tests", "stubs"))
+fresh()
 probe = subprocess.run([sys.executable, "-c", (
     "import sys, io, contextlib; sys.path.insert(0, 'worker')\n"
     "with contextlib.redirect_stdout(io.StringIO()):\n    import worker\n"

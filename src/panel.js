@@ -29,6 +29,10 @@ const pdfMessage = (d) =>
   `I've redacted a PDF on my computer: "${d.name}", ${d.pages} page${d.pages === 1 ? "" : "s"}, document id ${d.doc_id}. ` +
   "Please read it with the read_redacted_document tool. Placeholders like <PERSON_1> stand for hidden details: " +
   "keep them exactly as written and don't guess what they are.";
+const docxMessage = (d) =>
+  `I've redacted a Word file on my computer: "${d.name}", document id ${d.doc_id}. ` +
+  "Please read it with the read_redacted_document tool. Placeholders like <PERSON_1> stand for hidden details: " +
+  "keep them exactly as written and don't guess what they are.";
 const SEND_HEADER =
   "Here is the content, redacted on my computer. Placeholders like <PERSON_1> stand for hidden " +
   "details: keep them exactly as written and don't guess what they are.\n\n";
@@ -38,6 +42,7 @@ let file = null; // { name, b64 }
 let lastInput = null; // what was redacted last, so the review can re-run it
 const review = { keep: new Set(), add: new Set() };
 let pdf = null; // { doc_id, name, pages, verified, page }
+let docx = null; // { doc_id, name, verified, preview, removed... }
 let ready = false;
 
 // ---------- host connection ----------
@@ -208,6 +213,7 @@ async function redact() {
       chips.appendChild(c);
     }
     showPdf(r.pdf || null);
+    showDocx(r.docx || null, r.text_ok !== false);
     $("reviewStep").classList.remove("hidden");
     setMsg("redactMsg", `Done. ${r.total} item${r.total === 1 ? "" : "s"} hidden from ${r.source}.`, "ok");
     setMsg("sendMsg", "");
@@ -307,6 +313,7 @@ function showPdf(info) {
   $("pdfBox").classList.toggle("hidden", !pdf);
   $("textBox").classList.toggle("hidden", !!pdf);
   $("sendText").classList.toggle("hidden", !pdf);
+  $("copyMasked").classList.remove("hidden");
   if (!pdf) {
     $("send").textContent = "Send to chat";
     $("send").disabled = false;
@@ -325,6 +332,58 @@ function showPdf(info) {
   loadPage(1);
 }
 
+// ---------- Word: the text Claude will read, and what was taken out ----------
+
+function showDocx(info, textOk) {
+  docx = info;
+  const good = !!docx?.verified;
+  $("docBox").classList.toggle("hidden", !good);
+  $("docWarn").classList.add("hidden");
+  $("saveCopy").classList.toggle("hidden", !(good || pdf?.verified));
+  if (!docx) return;
+  $("textBox").classList.toggle("hidden", good);
+  $("sendText").classList.toggle("hidden", !good || !textOk);
+  $("copyMasked").classList.toggle("hidden", good);
+  if (!good) {
+    const why = docx.reason || `${docx.leak_count || "Some"} detected value(s) could still be found inside the Word file.`;
+    $("docWarn").textContent = `${why} The Word file is blocked. ` +
+      (textOk ? "You can send the text-only version below." : "The text-only version didn't pass its check either, so nothing can be sent.");
+    $("docWarn").classList.remove("hidden");
+    $("send").textContent = "Send as text";
+    $("send").disabled = !textOk;
+    return;
+  }
+  $("docText").value = docx.preview;
+  $("send").textContent = "Send redacted Word file to chat";
+  $("send").disabled = false;
+  const notes = [];
+  for (const r of docx.removed) notes.push(`Removed: ${r.what} (${r.name})`);
+  if (docx.images) {
+    notes.push(docx.images_removed
+      ? `${docx.images} picture(s) replaced with grey boxes.`
+      : `${docx.images} picture(s) kept in the file. Text inside them wasn't checked. Claude won't receive them.`);
+  }
+  if (docx.links) notes.push(`${docx.links} link address(es) removed.`);
+  if (docx.authors) notes.push(`${docx.authors} author name(s) replaced with "Author 1" and so on.`);
+  if (docx.hidden_text) notes.push("The file has hidden text. It is marked [hidden text] above and Claude will see it.");
+  $("docNotes").replaceChildren(...notes.map((n) => {
+    const li = document.createElement("li");
+    li.textContent = n;
+    return li;
+  }));
+}
+
+async function saveCopy() {
+  const doc = docx?.verified ? docx : pdf;
+  if (!doc) return;
+  try {
+    const r = await call("save_redacted_copy", { doc_id: doc.doc_id });
+    setMsg("sendMsg", `Saved on your Mac: ${r.path}`, "ok");
+  } catch (e) {
+    setMsg("sendMsg", e.message, "err");
+  }
+}
+
 async function loadPage(n) {
   if (!pdf) return;
   pdf.page = Math.min(Math.max(1, n), pdf.pages);
@@ -341,7 +400,8 @@ async function loadPage(n) {
 }
 
 async function send(asText = false) {
-  const text = pdf && !asText ? pdfMessage(pdf) : $("masked").value.trim();
+  const doc = asText ? null : pdf || (docx?.verified ? docx : null);
+  const text = doc ? (doc === pdf ? pdfMessage(doc) : docxMessage(doc)) : $("masked").value.trim();
   if (!text) return;
   const caps = app.getHostCapabilities?.() || {};
   if (!caps.message) {
@@ -350,9 +410,16 @@ async function send(asText = false) {
   }
   $("send").disabled = true;
   try {
-    const body = pdf && !asText ? text : SEND_HEADER + text;
-    const res = await app.sendMessage({ role: "user", content: [{ type: "text", text: body }] });
-    if (res?.isError) throw new Error("Claude declined the message.");
+    // Claude's reading tool refuses the document until this moment.
+    if (doc) await call("mark_document_sent", { doc_id: doc.doc_id });
+    const body = doc ? text : SEND_HEADER + text;
+    try {
+      const res = await app.sendMessage({ role: "user", content: [{ type: "text", text: body }] });
+      if (res?.isError) throw new Error("Claude declined the message.");
+    } catch (e) {
+      if (doc) await call("mark_document_sent", { doc_id: doc.doc_id, sent: false }).catch(() => {});
+      throw e;
+    }
     setMsg("sendMsg", "Sent to the chat.", "ok");
   } catch (e) {
     setMsg("sendMsg", `Couldn't send: ${e.message}. Use Copy instead.`, "err");
@@ -428,6 +495,7 @@ function wire() {
   $("input").addEventListener("input", updateRedactButton);
   $("redact").addEventListener("click", redact);
   $("send").addEventListener("click", () => send(false));
+  $("saveCopy").addEventListener("click", saveCopy);
   $("sendText").addEventListener("click", () => send(true));
   $("apply").addEventListener("click", applyReview);
   $("addBtn").addEventListener("click", addMissed);

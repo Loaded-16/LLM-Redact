@@ -6,7 +6,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { build } from "esbuild";
 import { chromium } from "playwright-core";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync } from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -15,6 +15,7 @@ import { fileURLToPath } from "node:url";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SHOTS = process.env.SHOT_DIR || path.join(os.tmpdir(), "redactor-shots");
 mkdirSync(SHOTS, { recursive: true });
+for (const v of ["REDACTOR_STORE", "REDACTOR_STATE", "REDACTOR_SAVE_DIR"]) process.env[v] = mkdtempSync(path.join(os.tmpdir(), "redactor-ui-"));
 
 let pass = 0;
 let fail = 0;
@@ -54,7 +55,7 @@ const SECRETS = [
 
 async function main() {
   // Real MCP server
-  const transport = new StdioClientTransport({ command: process.execPath, args: [path.join(ROOT, "dist", "server.js")], stderr: "ignore" });
+  const transport = new StdioClientTransport({ command: process.execPath, args: [path.join(ROOT, "dist", "server.js")], env: { ...process.env }, stderr: "ignore" });
   const client = new Client({ name: "ui-test-host", version: "1.0.0" });
   await client.connect(transport);
   const { tools } = await client.listTools();
@@ -192,11 +193,41 @@ async function main() {
   const pdfMsg = (await page.evaluate(() => window.hostLog.messages.at(-1)))?.content?.[0]?.text ?? "";
   modelReadable.push({ type: "text", text: pdfMsg });
   const docId = (pdfMsg.match(/doc_[0-9a-f]{12}/) || [])[0];
-  check("PDF: chat message names the document and the tool", !!docId && pdfMsg.includes("read_redacted_document") && pdfMsg.includes("brief (redacted).pdf"), pdfMsg);
+  check("PDF: chat message names the document and the tool", !!docId && pdfMsg.includes("read_redacted_document") && /"Document \d+ \(redacted\)\.pdf"/.test(pdfMsg) && !pdfMsg.includes("brief"), pdfMsg);
   // What Claude gets when it follows the message:
   const read = await client.callTool({ name: "read_redacted_document", arguments: { doc_id: docId } });
   modelReadable.push(...read.content.filter((c) => c.type === "text"));
   check("PDF: Claude can read it", read.content.some((c) => c.type === "image") && !read.isError);
+
+  // ---------- Word: redacted in place, exact text shown, sent by reference ----------
+  const contract = path.join(SHOTS, "Rami Haddad contract.docx");
+  execFileSync(path.join(ROOT, ".venv", "bin", "python"), [path.join(ROOT, "tests", "make_test_docx.py"), contract]);
+  await f.locator("#clearFile").click();
+  await f.locator("#picker").setInputFiles(contract);
+  await f.locator("#redact").click();
+  await f.locator("#docBox:not(.hidden)").waitFor({ timeout: 120000 });
+  const preview = await f.locator("#docText").inputValue();
+  check("Word: shows the numbered text Claude will see", preview.startsWith("[1] (heading 1) Services Agreement") && !preview.includes("Haddad"), preview.slice(0, 200));
+  const notes = await f.locator("#docNotes li").allTextContents();
+  check("Word: says what was removed, by name", notes.some((n) => n.includes("Payroll_Rami.xlsx")) && notes.some((n) => /picture/.test(n)), notes);
+  await page.screenshot({ path: path.join(SHOTS, "panel-word.png"), fullPage: true });
+  await f.locator("#saveCopy").click();
+  await f.locator("#sendMsg.ok", { hasText: "Saved on your Mac" }).waitFor();
+  const n0 = await page.evaluate(() => window.hostLog.messages.length);
+  check("Word: nothing sent before Send is pressed", n0 === before + 1, n0);
+  await f.locator("#send").click();
+  await page.waitForFunction((n) => window.hostLog.messages.length > n, n0);
+  const wMsg = (await page.evaluate(() => window.hostLog.messages.at(-1)))?.content?.[0]?.text ?? "";
+  modelReadable.push({ type: "text", text: wMsg });
+  const wId = (wMsg.match(/doc_[0-9a-f]{12}/) || [])[0];
+  const wRead = await client.callTool({ name: "read_redacted_document", arguments: { doc_id: wId } });
+  modelReadable.push(...wRead.content);
+  check("Word: Claude reads exactly what the panel showed", wRead.content[1]?.text === preview, wRead.content);
+  await f.locator("#clearFile").click();
+  await f.locator("#input").fill("Ping Lina Azar");
+  await f.locator("#redact").click();
+  await f.locator("#docBox").waitFor({ state: "hidden" });
+  check("Word: panel goes back to text for the next item", await f.locator("#textBox").isVisible() && (await f.locator("#send").textContent()) === "Send to chat");
 
   // ---------- forget all (two-step, no popups) ----------
   await f.locator("#reset").click();

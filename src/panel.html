@@ -171,6 +171,10 @@
   .pager { display: flex; align-items: center; justify-content: space-between; font-size: 12.5px; color: var(--text2); margin-bottom: 8px; font-variant-numeric: tabular-nums; }
   .pageimg { width: 100%; border: 1px solid var(--border); border-radius: var(--radius-sm); background: #fff; display: block; min-height: 120px; box-shadow: 0 2px 8px color-mix(in srgb, #000 8%, transparent); }
 
+  #docText { min-height: 280px; }
+  .notes { margin: 8px 0 0; padding: 0 0 0 18px; color: var(--text2); font-size: 12px; }
+  .notes li { margin: 2px 0; overflow-wrap: anywhere; }
+
   /* footer */
   .foot { display: flex; justify-content: space-between; align-items: center; gap: 8px; color: var(--text2); font-size: 12px; margin-top: 2px; padding: 4px 2px 0; flex-wrap: wrap; }
   #held { display: inline-flex; align-items: center; gap: 6px; font-variant-numeric: tabular-nums; }
@@ -217,9 +221,9 @@
       <label for="terms" class="field-label">Always hide these words</label>
       <input id="terms" type="text" placeholder="Client or project names, comma separated">
       <p class="hint">Arabic-script surnames aren't detected, so add them here.</p>
-      <p class="subhead">For PDFs</p>
+      <p class="subhead">For PDFs and Word files</p>
       <label class="check"><input type="checkbox" id="removeImages"> Remove photos and logos</label>
-      <label class="check"><input type="checkbox" id="flatten"> Flatten pages into pictures (safest)</label>
+      <label class="check"><input type="checkbox" id="flatten"> Flatten PDF pages into pictures (safest)</label>
     </details>
 
     <div class="row"><button id="redact" class="primary" disabled>Redact</button></div>
@@ -248,6 +252,12 @@
       <p class="hint" id="pdfHint">Exactly what Claude will see. Text inside photos isn't hidden.</p>
       <p class="msg err hidden" id="pdfWarn"></p>
     </div>
+    <div id="docBox" class="hidden">
+      <p class="hint" id="docHint">This is exactly the text Claude will see. The file itself, with its formatting, stays on your Mac.</p>
+      <textarea id="docText" class="mono" readonly spellcheck="false" dir="auto"></textarea>
+      <ul id="docNotes" class="notes"></ul>
+    </div>
+    <p class="msg err hidden" id="docWarn"></p>
     <div id="textBox">
       <textarea id="masked" class="mono" spellcheck="false"></textarea>
       <p class="hint">Edit freely. Anything visible here will be shared.</p>
@@ -255,6 +265,7 @@
     <div class="row">
       <button id="send" class="primary">Send to chat</button>
       <button id="sendText" class="hidden">Send as text instead</button>
+      <button id="saveCopy" class="hidden">Save redacted copy</button>
       <button id="copyMasked" class="link">Copy</button>
     </div>
     <div id="sendMsg" class="msg"></div>

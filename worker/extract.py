@@ -95,13 +95,38 @@ _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 _FALLBACK = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fallback"
 
 
+# Fields that print the file's own name, path, author or properties.
+FILE_FIELDS = {"FILENAME", "AUTHOR", "LASTSAVEDBY", "USERNAME", "USERADDRESS", "USERINITIALS", "TEMPLATE", "TITLE",
+               "SUBJECT", "KEYWORDS", "COMMENTS", "DOCPROPERTY", "INFO"}
+FILE_DETAILS = "[file details removed]"
+
+
 def _docx_paragraph(p):
     """(text of the paragraph, [text box contents anchored in it])"""
     out, boxes = [], []
+    fields = []  # open fields: [instruction so far, where its result starts in out]
 
     def walk(node):
         for el in node:
             tag = el.tag
+            if tag == _W + "fldChar":
+                step = el.get(_W + "fldCharType")
+                if step == "begin":
+                    fields.append(["", None])
+                elif fields and step == "separate":
+                    fields[-1][1] = len(out)
+                elif fields and step == "end":
+                    instr, at = fields.pop()
+                    if at is not None and (instr.split() or [""])[0].upper() in FILE_FIELDS:
+                        out[at:] = [FILE_DETAILS]
+                continue
+            if tag == _W + "instrText":
+                if fields:
+                    fields[-1][0] += el.text or ""
+                continue
+            if tag == _W + "fldSimple" and ((el.get(_W + "instr") or "").split() or [""])[0].upper() in FILE_FIELDS:
+                out.append(FILE_DETAILS)
+                continue
             if tag == _FALLBACK or tag in (_W + "del", _W + "moveFrom"):
                 continue  # second copy of a text box, or text deleted in tracked changes
             if tag == _W + "txbxContent":
