@@ -291,8 +291,14 @@ CURRENCY_RE = re.compile(
 )
 
 
+NUMBER_TYPES = ("PHONE_NUMBER", "LB_PHONE", "LONG_NUMBER", "BANK_ACCOUNT", "CREDIT_CARD", "IBAN_CODE")
+
+
 def looks_like_amount(text, result):
     """True when a number match is really a money amount ("70 000 000 LBP")."""
+    # "balance 151 249 997", whatever kind of number a model took it for.
+    if result.entity_type in NUMBER_TYPES and follows_amount_word(text, result.start, result.end):
+        return True
     # Labelled accounts and IBANs are never amounts ("Account 1234567890 USD").
     if result.entity_type not in ("PHONE_NUMBER", "LB_PHONE", "LONG_NUMBER"):
         return False
@@ -301,8 +307,6 @@ def looks_like_amount(text, result):
     after = text[result.end:result.end + 8]
     if follows_phone_label(text, result.start) and re.match(rf"\W*{CURRENCY_RE.pattern[4:]}\W*\d", text[result.end:result.end + 20], re.I):
         return False  # "Phone: 71 234 567 USD 500": the currency belongs to the next number
-    if follows_amount_word(text, result.start, result.end):
-        return True
     before = text[max(0, result.start - 8):result.start]
     return bool(CURRENCY_RE.search(after) or CURRENCY_RE.search(before))
 

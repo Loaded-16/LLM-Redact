@@ -57,7 +57,7 @@ for t in ["Hotel 70 000 000 LBP", "Mobile: 70 000 000 LBP", "Wire transfer\n70 1
           "Dated 01/12/2026, period 03/2026", "Passport photos 12500 USD", "Account balance 1250000", "Budget 71 234 567", "The balance is 151249997 today"]:
     check(f"left alone: {t!r}", text(t) == t, text(t))
 
-for t in ["Balance account no 1234567890", "Fee: call 03 123 456", "total 0012345678901", "My budget contact is 71 234 567"]:
+for t in ["Balance account no 1234567890", "Fee: call 03 123 456", "total 0012345678901", "Total due. Account No: 1234567890", "My budget contact is 71 234 567"]:
     check(f"still hidden near an amount word: {t!r}", not re.search(r"\d{3}", text(t)), text(t))
 
 # ---- labelled table columns ----
