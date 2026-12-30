@@ -27686,6 +27686,7 @@ var require_dist = __commonJS({
 
 // src/server.js
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -37606,6 +37607,22 @@ function sweepUploads() {
   const now = Date.now();
   for (const [id, u2] of uploads) if (now - u2.at > UPLOAD_TTL_MS) uploads.delete(id);
 }
+var panels = /* @__PURE__ */ new Map();
+var MAX_PANELS = 8;
+function openPanel() {
+  const id = `panel_${randomUUID()}`;
+  panels.set(id, { state: null, file: null });
+  while (panels.size > MAX_PANELS) panels.delete(panels.keys().next().value);
+  return id;
+}
+function usePanel(id) {
+  const p2 = id && panels.get(id);
+  if (p2) {
+    panels.delete(id);
+    panels.set(id, p2);
+  }
+  return p2 || null;
+}
 var errorResult = (err) => ({
   isError: true,
   content: [{ type: "text", text: `Error: ${err.message}` }],
@@ -37631,14 +37648,15 @@ function createServer(worker) {
       inputSchema: {},
       _meta: { ui: { resourceUri: PANEL_URI } }
     },
-    async () => ({
-      content: [
-        {
-          type: "text",
-          text: "The private redaction panel is open. Wait for the user to send the redacted content into the chat. In that content, placeholders such as <PERSON_1> or <EMAIL_ADDRESS_2> stand for hidden details. Keep every placeholder exactly as written in your replies, never guess what it stands for, and do not ask the user to reveal it."
-        }
-      ]
-    })
+    async () => {
+      const instructions = "The private redaction panel is open. Wait for the user to send the redacted content into the chat. In that content, placeholders such as <PERSON_1> or <EMAIL_ADDRESS_2> stand for hidden details. Keep every placeholder exactly as written in your replies, never guess what it stands for, and do not ask the user to reveal it.";
+      const panel_id = openPanel();
+      return {
+        content: [{ type: "text", text: instructions }],
+        structuredContent: { panel_id, instructions },
+        _meta: { panel_id }
+      };
+    }
   );
   const appOnly = { ui: { resourceUri: PANEL_URI, visibility: ["app"] } };
   K3(
@@ -37695,12 +37713,20 @@ function createServer(worker) {
         custom_terms: external_exports.array(external_exports.string()).optional(),
         keep: external_exports.array(external_exports.string()).optional(),
         remove_images: external_exports.boolean().optional(),
-        flatten: external_exports.boolean().optional()
+        flatten: external_exports.boolean().optional(),
+        panel_id: external_exports.string().max(64).optional(),
+        reuse_file: external_exports.boolean().optional()
       },
       _meta: appOnly
     },
-    async ({ text, file_name, file_b64, upload_id, entities, custom_terms, keep, remove_images, flatten }) => {
+    async ({ text, file_name, file_b64, upload_id, entities, custom_terms, keep, remove_images, flatten, panel_id, reuse_file }) => {
       try {
+        const panel = usePanel(panel_id);
+        if (reuse_file) {
+          if (!panel?.file) throw new Error("That file is no longer in memory. Please add it again.");
+          file_name = panel.file.name;
+          file_b64 = panel.file.b64;
+        }
         if (upload_id) {
           const u2 = uploads.get(upload_id);
           uploads.delete(upload_id);
@@ -37711,6 +37737,7 @@ function createServer(worker) {
         if (file_b64 && file_b64.length * 3 / 4 > MAX_FILE_BYTES) {
           throw new Error("File is larger than 10 MB.");
         }
+        if (panel) panel.file = file_b64 ? { name: file_name, b64: file_b64 } : null;
         const result = await worker.request("redact", {
           text,
           file_name,
@@ -37730,6 +37757,38 @@ function createServer(worker) {
       } catch (err) {
         return errorResult(err);
       }
+    }
+  );
+  K3(
+    server,
+    "save_panel_state",
+    {
+      title: "Remember the panel",
+      description: "Panel-only. Keeps what the panel shows in memory, for when the chat is opened again.",
+      inputSchema: { panel_id: external_exports.string().max(64), state: external_exports.string().max(12e6) },
+      _meta: appOnly
+    },
+    async ({ panel_id, state }) => {
+      const panel = usePanel(panel_id);
+      if (panel) panel.state = state;
+      return { content: [{ type: "text", text: "Kept." }], structuredContent: { kept: !!panel } };
+    }
+  );
+  K3(
+    server,
+    "load_panel_state",
+    {
+      title: "Bring the panel back",
+      description: "Panel-only. Returns what the panel showed before the chat was left.",
+      inputSchema: { panel_id: external_exports.string().max(64) },
+      _meta: appOnly
+    },
+    async ({ panel_id }) => {
+      const panel = usePanel(panel_id);
+      return {
+        content: [{ type: "text", text: "Done." }],
+        structuredContent: { known: !!panel, state: panel?.state ?? null }
+      };
     }
   );
   K3(
@@ -37891,6 +37950,8 @@ ${r2.text}` });
     },
     async () => {
       try {
+        for (const p2 of panels.values()) p2.state = p2.file = null;
+        uploads.clear();
         const result = await worker.request("reset");
         return { content: [{ type: "text", text: "Codebook cleared." }], structuredContent: result };
       } catch (err) {
@@ -37914,7 +37975,7 @@ async function main() {
   process.stdin.on("close", shutdown);
 }
 main().catch((err) => {
-  log(`fatal: ${err.stack || err.message}`);
+  log(`fatal: ${err.code ?? err.name}`);
   process.exit(1);
 });
 export {

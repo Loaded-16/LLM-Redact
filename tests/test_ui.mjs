@@ -77,7 +77,7 @@ async function main() {
   const browser = await chromium.launch({ executablePath: findChrome() });
   const errors = [];
 
-  async function openPanel(theme) {
+  async function openPanel(theme, openResult) {
     const page = await browser.newPage({ viewport: { width: 660, height: 1300 } });
     page.on("pageerror", (e) => errors.push(`${theme}: ${e.message}`));
     page.on("console", (m) => m.type() === "error" && errors.push(`${theme}: ${m.text()}`));
@@ -90,10 +90,11 @@ async function main() {
     });
     await page.goto(url);
     await page.waitForFunction(() => typeof window.startHost === "function");
-    await page.evaluate(([html, t]) => window.startHost(html, t), [panelHtml, theme]);
+    const load = () => page.evaluate(([html, t, r]) => window.startHost(html, t, r), [panelHtml, theme, openResult]);
+    await load();
     const f = page.frameLocator("#panel");
     await f.locator("#status.ok").waitFor({ timeout: 90000 });
-    return { page, f };
+    return { page, f, load };
   }
 
   // ---------- light theme: full flow with pasted text ----------
@@ -301,6 +302,92 @@ async function main() {
   await f.locator("#held", { hasText: "0 hidden values" }).waitFor();
   check("second click clears the codebook", true);
   await page.close();
+
+  // ---------- leaving the chat and coming back ----------
+  const opened = await client.callTool({ name: "open_redactor", arguments: {} });
+  modelReadable.push(...opened.content, { type: "text", text: JSON.stringify(opened.structuredContent) });
+  const p2 = await openPanel("light", opened);
+  const g = p2.f;
+  const comeBack = async (ms = 0) => {
+    if (ms) await p2.page.waitForTimeout(ms);
+    await p2.load();
+    await g.locator("#status.ok").waitFor();
+    await g.locator("#redactMsg.ok", { hasText: "where you left off" }).waitFor({ timeout: 10000 });
+  };
+  const run = async () => { await g.locator("#redact").click(); await g.locator("#redactMsg.ok", { hasText: "Done." }).waitFor({ timeout: 120000 }); };
+  const openReview = () => g.locator("#reviewBox").evaluate((d) => { d.open = true; });
+  const val = (id) => g.locator(id).inputValue();
+  await g.locator("#input").fill("Karim Aoun met Lina Azar about the Cedar launch.");
+  await run();
+  const text1 = await val("#masked");
+  await comeBack(400);
+  check("come back: the text and the result are still there", (await val("#input")).startsWith("Karim Aoun met") && (await val("#masked")) === text1 && !(await g.locator("#send").isDisabled()), await val("#masked"));
+  await openReview();
+  await g.locator("#reviewList label", { hasText: "Lina Azar" }).locator("input").uncheck();
+  await g.locator("#addTerm").fill("Cedar");
+  await g.locator("#addBtn").click();
+  await comeBack(); // at once, without waiting
+  check("come back: changes that wait for Apply still block sending",
+    (await g.locator("#send").isDisabled()) && (await g.locator("#pendingMsg").isVisible()) &&
+    !(await g.locator("#reviewList label", { hasText: "Lina Azar" }).locator("input").isChecked()) &&
+    (await g.locator("#reviewList label", { hasText: "Cedar" }).locator(".meta").textContent()) === "will be added");
+  await g.locator("#apply").click();
+  await g.locator("#pendingMsg").waitFor({ state: "hidden" });
+  check("come back: Apply then does what was asked", /^<PERSON_\d+> met Lina Azar about the <CUSTOM_\d+> launch\.$/.test(await val("#masked")), await val("#masked"));
+  await g.locator("#masked").fill("shortened by hand");
+  await comeBack(400);
+  check("come back: edits by hand are kept, and still noticed", (await val("#masked")) === "shortened by hand" && (await g.locator("#apply").isDisabled()));
+  await openReview();
+  await g.locator("#addTerm").fill("met");
+  await g.locator("#apply").click();
+  check("come back: Apply still asks before dropping those edits", (await val("#masked")) === "shortened by hand" && /discard/.test(await g.locator("#apply").textContent()));
+  await g.locator("#input").fill("Second item: Lina Azar owes Karim Aoun.");
+  await run();
+  check("come back: an earlier untick doesn't reach the next item", !/Lina|Azar|Karim|Aoun/.test(await val("#masked")), await val("#masked"));
+
+  await g.locator("#picker").setInputFiles(contract);
+  await g.locator("#fileRow.show").waitFor();
+  await run();
+  const doc1 = await val("#docText");
+  await comeBack(400);
+  check("come back: a Word file's preview is still there", (await val("#docText")) === doc1 && (await g.locator("#fileName").textContent()).startsWith("Rami Haddad contract.docx") && await g.locator("#saveCopy").isVisible());
+  await openReview();
+  await g.locator("#addTerm").fill("producer");
+  await g.locator("#apply").click();
+  await g.locator("#redactMsg.ok", { hasText: "Done." }).waitFor({ timeout: 120000 });
+  check("come back: Apply works on the file without adding it again", !(await val("#docText")).includes("producer") && !(await val("#docText")).includes("Haddad"), (await val("#docText")).slice(0, 300));
+  await g.locator("#send").click();
+  await g.locator("#sendMsg.ok").waitFor();
+  const m2 = (await p2.page.evaluate(() => window.hostLog.messages.at(-1))).content[0].text;
+  modelReadable.push({ type: "text", text: m2 });
+  const r2 = await client.callTool({ name: "read_redacted_document", arguments: { doc_id: m2.match(/doc_[0-9a-f]{12}/)[0] } });
+  modelReadable.push(...r2.content);
+  check("come back: Claude reads the version on screen", r2.content[1]?.text === (await val("#docText")));
+  await comeBack(400);
+  check("come back: it still says it was sent", (await g.locator("#sendMsg").textContent()).startsWith("Sent"));
+  await g.locator("#picker").setInputFiles(pdfPath);
+  await run();
+  await comeBack(400);
+  await g.locator("#pageImg").evaluate((img) => img.complete && img.naturalWidth > 0 ? true : new Promise((r) => (img.onload = () => r(true))));
+  check("come back: a PDF's page preview loads again", await g.locator("#pdfBox").isVisible() && !(await g.locator("#send").isDisabled()));
+  check("come back: nothing is kept in the browser's own storage", await g.locator("body").evaluate(() => { try { return localStorage.length === 0; } catch { return true; } }));
+
+  const other = await client.callTool({ name: "open_redactor", arguments: {} });
+  const p3 = await openPanel("light", other);
+  await p3.page.waitForTimeout(500);
+  check("come back: a second panel starts empty", (await p3.f.locator("#input").inputValue()) === "" && await p3.f.locator("#reviewStep").isHidden());
+  await p3.page.close();
+  await g.locator("#reset").click();
+  await g.locator("#reset").click();
+  await g.locator("#held", { hasText: "0 hidden values" }).waitFor();
+  await p2.page.waitForTimeout(500);
+  const forgotten = await client.callTool({ name: "load_panel_state", arguments: { panel_id: opened.structuredContent.panel_id } });
+  check("come back: Forget all leaves nothing to bring back", forgotten.structuredContent.known && forgotten.structuredContent.state === null, forgotten.structuredContent);
+  await p2.page.close();
+  const stale = await openPanel("light", { content: [], structuredContent: { panel_id: "panel_from_before" } });
+  await stale.f.locator("#redactMsg", { hasText: "starts empty" }).waitFor({ timeout: 5000 });
+  check("come back: after a restart the panel says why it is empty", true);
+  await stale.page.close();
 
   // ---------- dark theme renders ----------
   const dark = await openPanel("dark");

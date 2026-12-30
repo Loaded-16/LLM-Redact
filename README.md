@@ -51,6 +51,8 @@ Example: `bash setup.sh --ocr`. Models download once during setup and then load 
 5. Check the result and press **Send to chat** (or **Send redacted PDF / Word file to chat**). **Save redacted copy** keeps the redacted file in `Documents/LLM-Redact`.
 6. Paste Claude's reply into **Restore Claude's reply** to see the real names.
 
+If you leave the chat and come back, the panel picks up where it left off, including changes you hadn't applied. This is kept in memory only, for the last 8 panels, and is gone after **Forget all** or when Claude Desktop quits. A file you added but didn't redact yet has to be added again.
+
 The same value keeps the same placeholder until Claude Desktop quits. **Forget all** clears the codebook and cached files. Placeholder numbers are never used twice, not even after a restart, so an old chat can't be restored to the wrong person. Only the counts are saved, in `~/Library/Application Support/LLM-Redact`.
 
 ### Word files

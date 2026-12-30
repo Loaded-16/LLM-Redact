@@ -45,6 +45,10 @@ const review = { keep: new Set(), add: new Set() };
 let dirty = false; // review or settings changed since the result on screen was made
 let shown = ""; // the result as it came back, to notice edits made by hand
 let discardOk = false; // the user confirmed losing those edits
+let panelId = null; // names this panel in the server's memory, see saveState
+let gotPanelId;
+const panelIdReady = new Promise((r) => (gotPanelId = r));
+let result = null; // the last answer from redact_content, as shown in step 2
 let busy = false; // a redaction or a send is running
 let sendOk = false; // the result on screen passed its checks
 let pdf = null; // { doc_id, name, pages, verified, page }
@@ -62,8 +66,14 @@ function applyContext(ctx) {
   if (ctx.styles?.css?.fonts) applyHostFonts(ctx.styles.css.fonts);
 }
 app.onhostcontextchanged = (ctx) => applyContext({ ...app.getHostContext(), ...ctx });
-app.ontoolresult = () => {};
-app.onteardown = async () => ({});
+app.ontoolresult = (res) => {
+  panelId = res?.structuredContent?.panel_id ?? res?._meta?.panel_id ?? null;
+  gotPanelId();
+};
+app.onteardown = async () => {
+  saveState();
+  return {};
+};
 
 async function call(name, args = {}) {
   const res = await app.callServerTool({ name, arguments: args });
@@ -73,6 +83,101 @@ async function call(name, args = {}) {
     throw new Error(text.replace(/^Error:\s*/, ""));
   }
   return data;
+}
+
+// ---------- pick up where it left off ----------
+// Claude drops this page when the user leaves the chat and loads an empty one
+// when they come back. What is on screen is kept by the local server, in memory.
+
+const SETTINGS = ["removeImages", "flatten"];
+let saving = false; // off until the earlier contents are back, so an empty page can't replace them
+let saveTimer = null;
+let lastSaved = "";
+
+function snapshot() {
+  return JSON.stringify({
+    input: $("input").value,
+    terms: $("terms").value,
+    entities: selectedEntities(),
+    settings: SETTINGS.map((id) => $(id).checked),
+    add: [...review.add],
+    keep: [...review.keep],
+    addTerm: $("addTerm").value,
+    last: lastInput && (lastInput.file ? { name: lastInput.file.name, label: lastInput.file.label } : { text: lastInput.text }),
+    fileShown: !!file && file === lastInput?.file,
+    result: lastInput ? result : null,
+    masked: $("masked").value,
+    shown,
+    dirty,
+    page: pdf?.page ?? 1,
+    reply: $("reply").value,
+    note: lastInput && $("sendMsg").classList.contains("ok") ? $("sendMsg").textContent : "",
+  });
+}
+
+async function saveState() {
+  clearTimeout(saveTimer);
+  saveTimer = null;
+  if (!saving || !panelId) return;
+  const state = snapshot();
+  if (state === lastSaved) return;
+  lastSaved = state;
+  await call("save_panel_state", { panel_id: panelId, state }).catch(() => { lastSaved = ""; });
+}
+
+function saveSoon() {
+  if (saving && !saveTimer) saveTimer = setTimeout(saveState, 250);
+}
+
+async function bringBack() {
+  // The host hands over the id right after the panel loads. Hosts that don't: start empty.
+  await Promise.race([panelIdReady, new Promise((r) => setTimeout(r, 3000))]);
+  if (!panelId) return;
+  let back = null;
+  try {
+    back = await call("load_panel_state", { panel_id: panelId });
+  } catch {
+    /* start empty */
+  }
+  if (back && !back.known) {
+    setMsg("redactMsg", "This panel starts empty: what it held is no longer in memory. That happens after Claude is restarted.");
+  }
+  const untouched = !file && !lastInput && !$("input").value;
+  if (back?.state && untouched) {
+    try {
+      restoreState(JSON.parse(back.state));
+    } catch {
+      clearResult();
+      review.keep.clear();
+    }
+  }
+  saving = true;
+  if (!untouched) saveSoon();
+}
+
+function restoreState(s) {
+  $("input").value = s.input;
+  $("terms").value = s.terms;
+  for (const cb of $("opts").querySelectorAll("input")) cb.checked = s.entities.includes(cb.value);
+  SETTINGS.forEach((id, i) => { $(id).checked = !!s.settings[i]; });
+  s.add.forEach((v) => review.add.add(v));
+  $("reply").value = s.reply;
+  if (s.last && s.result) {
+    s.keep.forEach((v) => review.keep.add(v));
+    // The file itself stays with the server, which runs it again on Apply.
+    lastInput = "text" in s.last ? { text: s.last.text } : { file: { name: s.last.name, label: s.last.label, stored: true } };
+    dirty = s.dirty;
+    showResult(s.result, s.page);
+    $("masked").value = s.masked;
+    shown = s.shown;
+    if (s.fileShown) showFile(lastInput.file);
+    $("addTerm").value = s.addTerm;
+    setMsg("sendMsg", s.note, s.note ? "ok" : "");
+    setMsg("redactMsg", "This is where you left off.", "ok");
+  }
+  updateRedactButton();
+  refreshActions();
+  lastSaved = snapshot();
 }
 
 // ---------- UI helpers ----------
@@ -154,10 +259,14 @@ async function takeFile(f) {
     setMsg("redactMsg", "That file is larger than 10 MB.", "err");
     return;
   }
-  file = { name: f.name, b64: toBase64(await f.arrayBuffer()) };
-  $("fileName").textContent = `${f.name} · ${(f.size / 1024).toFixed(0)} KB`;
-  $("fileRow").classList.add("show");
+  showFile({ name: f.name, label: `${f.name} · ${(f.size / 1024).toFixed(0)} KB`, b64: toBase64(await f.arrayBuffer()) });
   setMsg("redactMsg", "");
+}
+
+function showFile(f) {
+  file = f;
+  $("fileName").textContent = f.label;
+  $("fileRow").classList.add("show");
   updateRedactButton();
 }
 
@@ -183,11 +292,13 @@ function refreshActions() {
   $("reviewBox").inert = busy;
   $("pendingMsg").classList.toggle("hidden", !pending);
   if (pending) $("reviewBox").open = true; // the Apply button lives there
+  saveSoon();
 }
 
 function markChanged() {
   dirty = true;
   refreshActions();
+  saveState(); // right away: a change that waits for Apply must not get lost
 }
 
 // A new run rebuilds the result from the original, so what was deleted by hand
@@ -215,7 +326,7 @@ const sameWord = (a, b) => a.toLowerCase() === b.toLowerCase();
 
 // Take the previous item off the screen, so it can't be sent by mistake for the new one.
 function clearResult() {
-  lastInput = pdf = docx = null;
+  lastInput = pdf = docx = result = null;
   sendOk = dirty = false;
   shown = "";
   $("masked").value = $("docText").value = "";
@@ -242,6 +353,7 @@ async function redact(input) {
   refreshActions();
   $("redact").disabled = true;
   setMsg("redactMsg", "Redacting on your computer…");
+  await saveState(); // before the server swaps the file it keeps for this panel
   try {
     const args = {
       entities: selectedEntities(),
@@ -252,7 +364,10 @@ async function redact(input) {
       remove_images: $("removeImages").checked,
       flatten: $("flatten").checked,
     };
-    if (input.file) {
+    if (panelId) args.panel_id = panelId;
+    if (input.file?.stored) {
+      args.reuse_file = true;
+    } else if (input.file) {
       const file = input.file;
       // Send the file in chunks: one stdio message is capped at 10 MB.
       const uploadId = newId();
@@ -271,28 +386,7 @@ async function redact(input) {
     const r = await call("redact_content", args);
     lastInput = input;
     dirty = false;
-
-    $("masked").value = r.masked;
-    shown = $("masked").value;
-    renderReview(r.detections || []);
-    const chips = $("chips");
-    chips.innerHTML = "";
-    const entries = Object.entries(r.counts || {});
-    if (!entries.length) {
-      const c = document.createElement("span");
-      c.className = "chip";
-      c.textContent = "Nothing detected. Check carefully before sending.";
-      chips.appendChild(c);
-    }
-    for (const [type, n] of entries) {
-      const c = document.createElement("span");
-      c.className = "chip";
-      c.textContent = `${LABELS[type] || type}: ${n}`;
-      chips.appendChild(c);
-    }
-    showPdf(r.pdf || null);
-    showDocx(r.docx || null, r.text_ok !== false);
-    $("reviewStep").classList.remove("hidden");
+    showResult(r);
     setMsg("redactMsg", `Done. ${r.total} item${r.total === 1 ? "" : "s"} hidden from ${r.source}.`, "ok");
     setMsg("sendMsg", discarded ? "Your edits by hand were discarded. Check the result again before you send it." : "", discarded ? "err" : "");
     refreshHeld();
@@ -303,7 +397,33 @@ async function redact(input) {
     busy = false;
     updateRedactButton();
     refreshActions();
+    saveState();
   }
+}
+
+function showResult(r, page = 1) {
+  result = r;
+  $("masked").value = r.masked;
+  shown = $("masked").value;
+  renderReview(r.detections || []);
+  const chips = $("chips");
+  chips.innerHTML = "";
+  const entries = Object.entries(r.counts || {});
+  if (!entries.length) {
+    const c = document.createElement("span");
+    c.className = "chip";
+    c.textContent = "Nothing detected. Check carefully before sending.";
+    chips.appendChild(c);
+  }
+  for (const [type, n] of entries) {
+    const c = document.createElement("span");
+    c.className = "chip";
+    c.textContent = `${LABELS[type] || type}: ${n}`;
+    chips.appendChild(c);
+  }
+  showPdf(r.pdf || null, page);
+  showDocx(r.docx || null, r.text_ok !== false);
+  $("reviewStep").classList.remove("hidden");
 }
 
 // ---------- review: untick false hits, add misses, re-run ----------
@@ -323,14 +443,15 @@ function renderReview(rows) {
     const label = document.createElement("label");
     const cb = document.createElement("input");
     cb.type = "checkbox";
-    cb.checked = !row.kept;
+    // A tick taken away but not applied yet is still off after a reload.
+    cb.checked = !row.kept && ![...review.keep].some((k) => sameWord(k, row.value));
     const val = document.createElement("span");
-    val.className = "val" + (row.kept ? " off" : "") + (row.pending ? " added" : "");
+    val.className = "val" + (cb.checked ? "" : " off") + (row.pending ? " added" : "");
     val.textContent = row.value;
     val.title = row.value;
     const meta = document.createElement("span");
     meta.className = "meta";
-    meta.textContent = row.kept ? "kept visible" : row.pending ? "not found in this item" :
+    meta.textContent = row.kept ? "kept visible" : row.pending ? (dirty ? "will be added" : "not found in this item") :
       `${LABELS[row.type] || row.type} · ${row.tag}${row.count > 1 ? ` · ×${row.count}` : ""}`;
     cb.addEventListener("change", () => {
       const key = row.value;
@@ -387,7 +508,7 @@ async function applyReview() {
 
 // ---------- PDF preview ----------
 
-function showPdf(info) {
+function showPdf(info, page = 1) {
   pdf = info ? { ...info, page: 1 } : null;
   $("pdfBox").classList.toggle("hidden", !pdf);
   $("textBox").classList.toggle("hidden", !!pdf);
@@ -408,7 +529,7 @@ function showPdf(info) {
   }
   sendOk = !!pdf.verified;
   $("send").textContent = "Send redacted PDF to chat";
-  loadPage(1);
+  loadPage(page);
 }
 
 // ---------- Word: the text Claude will read, and what was taken out ----------
@@ -563,6 +684,9 @@ async function resetCodebook() {
     refreshActions();
     setHeld(0);
     $("restoreStep").open = true; // the confirmation lives in the restore step
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    lastSaved = snapshot(); // nothing goes back into memory until the user changes something
     setMsg("restoreMsg", "Forgotten. Placeholders already in the chat can no longer be restored.", "ok");
   } catch (e) {
     setMsg("restoreMsg", e.message, "err");
@@ -580,6 +704,10 @@ function newId() {
 
 function wire() {
   buildOptions();
+  document.addEventListener("input", saveSoon);
+  document.addEventListener("click", saveSoon);
+  addEventListener("pagehide", saveState);
+  document.addEventListener("visibilitychange", () => document.hidden && saveState());
   $("input").addEventListener("input", updateRedactButton);
   $("redact").addEventListener("click", redactNew);
   // Changing what to hide after a result is shown needs a new run too.
@@ -635,6 +763,8 @@ async function init() {
     const extras = [f.gliner === "on" && "GLiNER", f.arabic === "on" && "Arabic", f.ocr && "OCR"].filter(Boolean);
     setStatus(`Presidio ready · local${extras.length ? " · " + extras.join(" · ") : ""}`, "ok");
     setHeld(s.values_held ?? 0);
+    updateRedactButton();
+    await bringBack();
   } catch (e) {
     setStatus("Presidio not running", "err");
     setMsg("redactMsg", e.message, "err");

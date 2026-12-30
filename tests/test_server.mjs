@@ -61,11 +61,11 @@ async function main() {
   // tools
   const { tools } = await client.listTools();
   const byName = Object.fromEntries(tools.map((t) => [t.name, t]));
-  check("lists 10 tools", tools.length === 10, tools.map((t) => t.name));
+  check("lists 12 tools", tools.length === 12, tools.map((t) => t.name));
   const visibleToModel = tools.filter((t) => (t._meta?.ui?.visibility ?? ["model", "app"]).includes("model"));
   check("Claude sees only open_redactor and read_redacted_document",
     JSON.stringify(visibleToModel.map((t) => t.name).sort()) === '["open_redactor","read_redacted_document"]', visibleToModel.map((t) => t.name));
-  for (const n of ["upload_chunk", "redact_content", "preview_page", "restore_content", "redactor_status", "reset_codebook", "mark_document_sent", "save_redacted_copy"]) {
+  for (const n of ["upload_chunk", "redact_content", "preview_page", "restore_content", "redactor_status", "reset_codebook", "mark_document_sent", "save_redacted_copy", "save_panel_state", "load_panel_state"]) {
     check(`${n} is app-only`, JSON.stringify(byName[n]?._meta?.ui?.visibility) === '["app"]', byName[n]?._meta);
   }
   check("open_redactor links the panel", byName.open_redactor?._meta?.ui?.resourceUri === "ui://presidio-redactor/panel.html");
@@ -81,6 +81,20 @@ async function main() {
   const open = await client.callTool({ name: "open_redactor", arguments: {} });
   modelVisible.push(...open.content);
   check("open_redactor tells Claude to keep placeholders", open.content[0].text.includes("Keep every placeholder"));
+
+  const pid = open.structuredContent?.panel_id;
+  check("open_redactor gives the panel a random id and nothing else new",
+    /^panel_[0-9a-f-]{36}$/.test(pid) && Object.keys(open.structuredContent).sort().join() === "instructions,panel_id" && open.structuredContent.instructions === open.content[0].text, open);
+  modelVisible.push({ type: "text", text: JSON.stringify(open.structuredContent) });
+  const keepState = await client.callTool({ name: "save_panel_state", arguments: { panel_id: pid, state: '{"input":"Rami Haddad"}' } });
+  const loadState = await client.callTool({ name: "load_panel_state", arguments: { panel_id: pid } });
+  modelVisible.push(...keepState.content, ...loadState.content);
+  check("panel state: comes back to the panel only", loadState.structuredContent.state === '{"input":"Rami Haddad"}' && !JSON.stringify(loadState.content).includes("Rami"), loadState);
+  const wrongId = await client.callTool({ name: "load_panel_state", arguments: { panel_id: "panel_guess" } });
+  check("panel state: another id gets nothing", wrongId.structuredContent.known === false && wrongId.structuredContent.state === null, wrongId);
+  await client.callTool({ name: "reset_codebook", arguments: {} });
+  const goneState = await client.callTool({ name: "load_panel_state", arguments: { panel_id: pid } });
+  check("panel state: Forget all clears it", goneState.structuredContent.state === null, goneState);
 
   // status (waits for spaCy)
   const t0 = Date.now();
@@ -224,7 +238,7 @@ async function main() {
   const r = await broken.callTool({ name: "redactor_status", arguments: {} });
   check("missing Python: clear error, server stays up", r.isError === true && /setup/i.test(r.content[0].text), r.content);
   const again = await broken.listTools();
-  check("missing Python: still answers", again.tools.length === 10);
+  check("missing Python: still answers", again.tools.length === 12);
   await broken.close();
 
   console.log(`\n${pass} passed, ${fail} failed`);
