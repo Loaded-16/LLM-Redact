@@ -55,7 +55,7 @@ The same value keeps the same placeholder until Claude Desktop quits. **Forget a
 
 ## What it detects
 
-Names (English model or GLiNER, plus ~450 Lebanese/Arab first names in Latin and 140 in Arabic script), Lebanese and Gulf phone numbers, IBANs (checksum-verified), labelled account numbers, long ID-like numbers, emails, card numbers, IP addresses, and your own words. Places, dates, nationalities and links are optional.
+Names (English model or GLiNER, plus ~450 Lebanese/Arab first names in Latin and 140 in Arabic script), Lebanese and Gulf phone numbers, IBANs (checksum-verified), account, passport and ID numbers that follow a label or sit in a labelled table column, long ID-like numbers, emails, card numbers, IP addresses, and your own words. Places, dates, nationalities and links are optional.
 
 Left alone on purpose: currency amounts, short numbers in table cells, dates, years and short references.
 
@@ -65,6 +65,8 @@ Left alone on purpose: currency amounts, short numbers in table cells, dates, ye
 - Without `--arabic`, Arabic-script surnames aren't caught. Add them under "Always hide these words".
 - Unlabelled account numbers of 10 digits or fewer in a table cell aren't hidden.
 - Text inside images (logos, signatures, screenshots) isn't hidden. Use "Remove photos and images".
+- Text on a PDF layer that is switched off isn't shown to Claude, but stays inside the cached file unless you flatten it.
+- Word, PowerPoint and Excel files come out as text only, without their layout. Comments, charts and SmartArt aren't included.
 - Every redacted PDF is re-read before sending. If a detected value is still readable, only the text version is offered.
 - Redacted PDFs (never originals) are cached in `~/Library/Caches/presidio-redactor` for up to 24 hours.
 - About 100 pages per redaction.

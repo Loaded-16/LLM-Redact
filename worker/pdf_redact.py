@@ -40,9 +40,36 @@ def _engine():
     return _OCR_ENGINE
 
 
+def _picture_cover(page):
+    """Share of the page covered by its largest picture (0 to 1)."""
+    area = page.rect.get_area() or 1
+    return max(((pymupdf.Rect(i["bbox"]) & page.rect).get_area() / area for i in page.get_image_info()), default=0)
+
+
 def is_scanned(page):
     """No usable text layer, but there is something to read on the page."""
-    return len(page.get_text("text").strip()) < 15 and bool(page.get_images())
+    chars = len(page.get_text("text").strip())
+    if chars < 15:
+        return bool(page.get_images())
+    # A scan with only a stamp or page number typed on top ("Page 3 of 12"):
+    # the few typed characters must not hide that the rest is a picture.
+    return chars < 100 and _picture_cover(page) >= 0.85 and ocr_available()
+
+
+def is_searchable_scan(page):
+    """A picture of a page with invisible text over it, as scanners produce.
+
+    The words people see are pixels, so removing the text layer is not enough.
+    """
+    if _picture_cover(page) < 0.6:
+        return False
+    hidden = total = 0
+    for span in page.get_texttrace():
+        n = len(span["chars"])
+        total += n
+        if span["type"] == 3 or span.get("opacity", 1) == 0:
+            hidden += n
+    return total > 0 and hidden / total > 0.5
 
 
 def _ocr_page(page, key=None):
@@ -57,7 +84,7 @@ def _ocr_page(page, key=None):
             continue
         xs = [p[0] * scale for p in quad]
         ys = [p[1] * scale for p in quad]
-        lines.append((_respace(clean(text)), pymupdf.Rect(min(xs), min(ys), max(xs), max(ys))))
+        lines.append((split_glued(clean(text)), pymupdf.Rect(min(xs), min(ys), max(xs), max(ys))))
     lines.sort(key=lambda l: (round(l[1].y0 / 4), l[1].x0))
     if key is not None:
         _OCR_CACHE[key] = lines
@@ -67,7 +94,7 @@ def _ocr_page(page, key=None):
 _GLUED = re.compile(r"(?<=[a-z])(?=[A-Z][a-z])")
 
 
-def _respace(line):
+def split_glued(line):
     """OCR often drops spaces: "TransfertoKarimAoun" -> "Transferto Karim Aoun"."""
     return _GLUED.sub(" ", line)
 
@@ -84,7 +111,7 @@ def _ocr_chars(lines):
         for ch in line:
             w = pymupdf.get_text_length(ch, fontname="helv", fontsize=1) * scale
             text.append(ch)
-            boxes.append((pymupdf.Rect(x, r.y0, x + w, r.y1), 10_000 + n) if ch.strip() else None)
+            boxes.append((pymupdf.Rect(x, r.y0, x + w, r.y1), 10_000 + n, "h") if ch.strip() else None)
             x += w
         text.append("\n")
         boxes.append(None)
@@ -187,19 +214,25 @@ def page_chars(page):
         for line in block.get("lines", []):
             line_no += 1
             prev = None
+            dx, dy = (abs(d) for d in line.get("dir", (1, 0)))
+            # Which way the text runs: matters for the box drawn over it.
+            flow = "h" if dy < 0.05 else "v" if dx < 0.05 else "diagonal"
             for span in line.get("spans", []):
                 size = span.get("size", 10)
                 for ch in span.get("chars", []):
                     c = clean(ch["c"])
                     r = pymupdf.Rect(ch["bbox"])
-                    if prev is not None and c.strip() and r.x0 - prev.x1 > size * 0.25:
+                    gap = 0
+                    if prev is not None:
+                        gap = max(r.y0 - prev.y1, prev.y0 - r.y1) if flow == "v" else r.x0 - prev.x1
+                    if c.strip() and gap > size * 0.25:
                         text.append(" ")
                         boxes.append(None)  # a visual gap with no space glyph
                     if not c:
                         continue
                     for piece in c:
                         text.append(piece)
-                        boxes.append((r, line_no) if piece.strip() else None)
+                        boxes.append((r, line_no, flow) if piece.strip() else None)
                     if c.strip():
                         prev = r
             text.append("\n")
@@ -208,7 +241,7 @@ def page_chars(page):
 
 
 def find_rects(chars, value, bounded=True):
-    """One rectangle per line for every match of value on the page."""
+    """[(rectangle, text direction)], one per line for every match of value on the page."""
     text, boxes = chars
     pat = value_pattern(value, bounded)
     rects = []
@@ -219,8 +252,8 @@ def find_rects(chars, value, bounded=True):
         for i in range(m.start(), m.end()):
             if boxes[i] is None:
                 continue
-            r, line = boxes[i]
-            lines[line] = lines[line] | r if line in lines else pymupdf.Rect(r)
+            r, line, flow = boxes[i]
+            lines[line] = (lines[line][0] | r if line in lines else pymupdf.Rect(r), flow)
         rects.extend(lines.values())
     return rects
 
@@ -239,6 +272,7 @@ def redact_pdf(data, replacements, remove_images=False, flatten=False):
     scanned = [is_scanned(page) for page in doc]
     if any(scanned) and not ocr_available():
         raise _need_ocr_error()
+    pixels = [s or is_searchable_scan(page) for s, page in zip(scanned, doc)]
     all_chars = [_ocr_chars(_ocr_page(page, (digest, i))) if scanned[i] else page_chars(page)
                  for i, page in enumerate(doc)]
     # A value detected in this document but not found as a whole word anywhere
@@ -255,17 +289,19 @@ def redact_pdf(data, replacements, remove_images=False, flatten=False):
 
         covered = []
         for value, tag in replacements:
-            for rect in find_rects(chars, value, bounded=value not in loose):
+            for rect, flow in find_rects(chars, value, bounded=value not in loose):
                 located.add(value)
                 # Text lines overlap by a point or two: a full-height box would
                 # also delete letters on the lines above and below.
-                h = rect.height
-                if scanned[page_index]:
+                h = min(rect.width, rect.height) if flow == "v" else rect.height
+                if pixels[page_index]:
                     # OCR positions are estimates: pad by about one character.
                     pad = max(h * 0.6, 3)
                     rect = pymupdf.Rect(rect.x0 - pad, rect.y0 - 1.5, rect.x1 + pad, rect.y1 + 1.5)
-                else:
+                elif flow == "h":
                     rect = pymupdf.Rect(rect.x0, rect.y0 + h * 0.18, rect.x1, rect.y1 - h * 0.18)
+                elif flow == "v":  # sideways text: trim the sides instead
+                    rect = pymupdf.Rect(rect.x0 + h * 0.18, rect.y0, rect.x1 - h * 0.18, rect.y1)
                 if any(rect in c for c in covered):
                     continue  # already inside a longer value's box ("Rami" in "Rami Haddad")
                 covered.append(rect)
@@ -293,7 +329,7 @@ def redact_pdf(data, replacements, remove_images=False, flatten=False):
 
         # On scanned pages the "text" is pixels: blank the pixels under each box.
         page.apply_redactions(
-            images=pymupdf.PDF_REDACT_IMAGE_PIXELS if (remove_images or scanned[page_index]) else pymupdf.PDF_REDACT_IMAGE_NONE,
+            images=pymupdf.PDF_REDACT_IMAGE_PIXELS if (remove_images or pixels[page_index]) else pymupdf.PDF_REDACT_IMAGE_NONE,
             graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
             text=pymupdf.PDF_REDACT_TEXT_REMOVE,
         )
@@ -304,6 +340,12 @@ def redact_pdf(data, replacements, remove_images=False, flatten=False):
     doc.set_toc([])
     for name in list(doc.embfile_names()):
         doc.embfile_del(name)
+    # Descriptions for screen readers, page labels, scripts and app data.
+    for key in ("StructTreeRoot", "MarkInfo", "PageLabels", "OpenAction", "AA", "PieceInfo", "Names", "AcroForm"):
+        doc.xref_set_key(doc.pdf_catalog(), key, "null")
+    for page in doc:
+        for key in ("PieceInfo", "AA"):
+            doc.xref_set_key(page.xref, key, "null")
 
     out = doc.tobytes(garbage=4, deflate=True, clean=True)
     doc.close()
@@ -316,10 +358,9 @@ def redact_pdf(data, replacements, remove_images=False, flatten=False):
     with pymupdf.open(stream=out, filetype="pdf") as check:
         texts = []
         for i, p in enumerate(check):
-            if (flatten or scanned[i]) and ocr_available():
+            texts.append(p.get_text("text"))
+            if (flatten or pixels[i]) and ocr_available():
                 texts.append("\n".join(t for t, _ in _ocr_page(p)))
-            else:
-                texts.append(p.get_text("text"))
         remaining_text = clean("\n".join(texts))
         meta = {k: v for k, v in (check.metadata or {}).items() if v and k not in ("format", "encryption")}
         pages = check.page_count

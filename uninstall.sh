@@ -17,4 +17,6 @@ with open(p, "w") as f:
     json.dump(data, f, indent=2)
 print("Removed presidio-redactor." if removed else "presidio-redactor was not in the config.")
 PYEOF
+# Redacted copies of PDFs (never originals), kept for up to 24 hours.
+rm -rf "$HOME/Library/Caches/presidio-redactor"
 echo "Quit and reopen Claude Desktop. You can now delete this folder."

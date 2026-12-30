@@ -150,7 +150,7 @@ async function main() {
   execFileSync(path.join(ROOT, ".venv", "bin", "python"), [path.join(ROOT, "tests", "make_test_pdf.py"), pdfPath]);
   const pdfB64 = readFileSync(pdfPath).toString("base64");
   await client.callTool({ name: "upload_chunk", arguments: { upload_id: "pdf-upload-01", index: 0, total: 1, data: pdfB64 } });
-  const pr = await client.callTool({ name: "redact_content", arguments: { upload_id: "pdf-upload-01", file_name: "brief.pdf" } });
+  const pr = await client.callTool({ name: "redact_content", arguments: { upload_id: "pdf-upload-01", file_name: "Rami Haddad brief.pdf" } });
   modelVisible.push(...pr.content);
   const doc = pr.structuredContent?.pdf;
   check("pdf: redacted in place and verified", doc?.verified === true && /^doc_[0-9a-f]{12}$/.test(doc.doc_id), pr.structuredContent?.pdf ?? pr.content);

@@ -37548,6 +37548,7 @@ var Worker = class {
         msg.ok ? p2.resolve(msg.result) : p2.reject(new Error(msg.error));
       }
     });
+    this.proc.stdin.on("error", (err) => log(`could not reach the worker: ${err.message}`));
     this.proc.stderr.on("data", (d2) => process.stderr.write(d2));
     this.proc.on("error", (err) => {
       log(`could not start worker: ${err.message}`);
@@ -37708,9 +37709,9 @@ function createServer(worker) {
           flatten
         });
         return {
-          // Short summary only. The masked text and the review list (which
+          // Short summary only, without the file name (it can hold a name). The masked text and the review list (which
           // holds real values, for the panel only) travel in structuredContent.
-          content: [{ type: "text", text: `Redacted ${result.total} item(s) from ${result.source}.` }],
+          content: [{ type: "text", text: `Redacted ${result.total} item(s).` }],
           structuredContent: result
         };
       } catch (err) {

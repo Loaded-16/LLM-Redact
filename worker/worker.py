@@ -15,7 +15,6 @@ Requests:
 """
 
 import base64
-import io
 import json
 import os
 import re
@@ -40,7 +39,9 @@ from presidio_anonymizer.operators import Operator, OperatorType  # noqa: E402
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from names import NameListRecognizer, clean_person_spans, person_tag_for, propagate_names  # noqa: E402
 from finance import (  # noqa: E402
-    LabelledAccountRecognizer, FlexIbanRecognizer, LongDigitsRecognizer, is_plain_amount, normalize_text, phone_is_amount_cell,
+    LabelledAccountRecognizer, FlexIbanRecognizer, LabelledIdRecognizer, LongDigitsRecognizer, TableColumnRecognizer,
+    WrappedCardRecognizer, ascii_digits, follows_phone_label, is_amount_cells, is_plain_amount, normalize_text,
+    phone_is_amount_cell,
 )
 import secrets  # noqa: E402
 
@@ -117,7 +118,9 @@ def build_analyzer():
     # Strong: has +961 / 00961 or a leading 0 (03 123 456, 01 234 567).
     # Weak: bare 8-digit mobile (70 123 456) only counts with context words,
     # so amounts like "70 000 000 LBP" are not masked.
+    # The first separator may also be a slash: 03/123456, 01/234567.
     sep = r"[\s.-]?"
+    sep1 = r"[\s./-]?"
     analyzer.registry.add_recognizer(
         PatternRecognizer(
             supported_entity="LB_PHONE",
@@ -131,7 +134,7 @@ def build_analyzer():
                 ),
                 Pattern(
                     "lb_local_zero",
-                    rf"(?<![\d+])0(?:3|[1-9]){sep}\d{{3}}{sep}\d{{3}}(?!\d)",
+                    rf"(?<![\d+])(?<!\d[/.-])0(?:3|[1-9]){sep1}\d{{3}}{sep}\d{{3}}(?!\d)",
                     0.6,
                 ),
                 Pattern(
@@ -167,6 +170,9 @@ def build_analyzer():
     analyzer.registry.add_recognizer(FlexIbanRecognizer())
     analyzer.registry.add_recognizer(LabelledAccountRecognizer())
     analyzer.registry.add_recognizer(LongDigitsRecognizer())
+    analyzer.registry.add_recognizer(LabelledIdRecognizer())
+    analyzer.registry.add_recognizer(TableColumnRecognizer())
+    analyzer.registry.add_recognizer(WrappedCardRecognizer())
 
     analyzer.registry.add_recognizer(NameListRecognizer())
 
@@ -227,6 +233,7 @@ class DocStore:
         self.sweep()
 
     def get(self, doc_id):
+        self.sweep()  # the 24 hours hold even when the server stays up for days
         paths = self._paths(doc_id)
         if not paths or not all(os.path.exists(p) for p in paths):
             return None
@@ -292,6 +299,8 @@ def looks_like_amount(text, result):
     if re.match(r"\s*(?:\+|00)", text[result.start:result.end]):
         return False  # international prefix: definitely a phone number
     after = text[result.end:result.end + 8]
+    if follows_phone_label(text, result.start) and re.match(rf"\W*{CURRENCY_RE.pattern[4:]}\W*\d", text[result.end:result.end + 20], re.I):
+        return False  # "Phone: 71 234 567 USD 500": the currency belongs to the next number
     before = text[max(0, result.start - 8):result.start]
     return bool(CURRENCY_RE.search(after) or CURRENCY_RE.search(before))
 
@@ -316,8 +325,6 @@ def relabel_account(text, result):
 
 def extract_text(file_name, data):
     ext = os.path.splitext(file_name.lower())[1]
-    if ext in (".txt", ".md", ".csv", ".tsv", ".json", ".html", ".htm", ".rtf", ".log"):
-        return data.decode("utf-8", errors="replace")
     if ext == ".pdf":
         from pdf_redact import page_texts
         text = "\n\n".join(t.strip() for t in page_texts(data) if t.strip())
@@ -327,42 +334,10 @@ def extract_text(file_name, data):
                 "Scanned PDFs need OCR, which this version does not do."
             )
         return text
-    if ext == ".docx":
-        import docx
-        d = docx.Document(io.BytesIO(data))
-        parts = [p.text for p in d.paragraphs]
-        for table in d.tables:
-            for row in table.rows:
-                parts.append(" | ".join(c.text.strip() for c in row.cells))
-        return "\n".join(parts)
-    if ext == ".pptx":
-        from pptx import Presentation
-        prs = Presentation(io.BytesIO(data))
-        out = []
-        for i, slide in enumerate(prs.slides, 1):
-            out.append(f"--- Slide {i} ---")
-            for shape in slide.shapes:
-                if shape.has_text_frame:
-                    out.append(shape.text_frame.text)
-                if getattr(shape, "has_table", False) and shape.has_table:
-                    for row in shape.table.rows:
-                        out.append(" | ".join(c.text for c in row.cells))
-            if slide.has_notes_slide and slide.notes_slide.notes_text_frame:
-                notes = slide.notes_slide.notes_text_frame.text.strip()
-                if notes:
-                    out.append(f"[Notes] {notes}")
-        return "\n".join(out)
-    if ext == ".xlsx":
-        from openpyxl import load_workbook
-        wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
-        out = []
-        for ws in wb.worksheets:
-            out.append(f"--- Sheet: {ws.title} ---")
-            for row in ws.iter_rows(values_only=True):
-                cells = ["" if v is None else str(v) for v in row]
-                if any(cells):
-                    out.append(" | ".join(cells))
-        return "\n".join(out)
+    from extract import file_text
+    text = file_text(ext, data)
+    if text is not None:
+        return text
     raise ValueError(
         f"Unsupported file type '{ext or file_name}'. "
         "Supported: PDF, Word (.docx), PowerPoint (.pptx), Excel (.xlsx), text files."
@@ -395,11 +370,26 @@ def op_redact(req):
     }
     if data is not None and name.lower().endswith(".pdf"):
         result["pdf"] = redact_pdf_document(name, data, values, bool(req.get("remove_images")), masked,
-                                            flatten=bool(req.get("flatten")))
+                                            flatten=bool(req.get("flatten")),
+                                            safe_name=mask_file_name(name, values, req))
     return result
 
 
-def redact_pdf_document(name, data, values, remove_images, masked, flatten=False):
+def mask_file_name(name, values, req):
+    """The file's name goes to the chat too: "Rami_Haddad contract.pdf"."""
+    from pdf_redact import split_glued
+
+    stem = os.path.splitext(os.path.basename(name))[0]
+    words = split_glued(re.sub(r"_+", " ", normalize_text(stem))).strip()
+    if not words:
+        return "document"
+    known = sorted(((re.sub(r"\s+", " ", v).strip(), tag) for v, tag in values if v.strip()),
+                   key=lambda x: len(x[0]), reverse=True)
+    masked = mask_with_values(detect_and_mask(words, req)[0], known, whole_words=True)
+    return stem if masked == words else masked
+
+
+def redact_pdf_document(name, data, values, remove_images, masked, flatten=False, safe_name="document"):
     """Redact the PDF itself and keep only the redacted copy, in memory."""
     from pdf_redact import page_texts, redact_pdf, still_present
 
@@ -414,12 +404,11 @@ def redact_pdf_document(name, data, values, remove_images, masked, flatten=False
     problems = sorted(set(report["leaks"]) | set(report["unlocated"]) | set(text_leaks))
     verified = not problems and not report["metadata_left"]
     doc_id = "doc_" + secrets.token_hex(6)
-    stem = os.path.splitext(os.path.basename(name))[0]
-    DOCS.put(doc_id, {"name": f"{stem} (redacted).pdf", "pdf": out, "pages": report["pages"],
+    DOCS.put(doc_id, {"name": f"{safe_name} (redacted).pdf", "pdf": out, "pages": report["pages"],
                       "masked_pages": masked_pages, "verified": verified})
     return {
         "doc_id": doc_id,
-        "name": f"{stem} (redacted).pdf",
+        "name": f"{safe_name} (redacted).pdf",
         "pages": report["pages"],
         "boxes": report["boxes"],
         "images_removed": report["images_removed"],
@@ -430,18 +419,38 @@ def redact_pdf_document(name, data, values, remove_images, masked, flatten=False
     }
 
 
-def mask_with_values(text, replacements):
+def mask_with_values(text, replacements, whole_words=False):
     """Replace known values (longest first) in one page's text, any spacing."""
     from pdf_redact import value_pattern
 
     for value, tag in replacements:
         pat = value_pattern(value)
-        if pat and pat.search(text):
-            text = pat.sub(tag, text)
-        elif pat:
-            loose = value_pattern(value, bounded=False)
-            text = loose.sub(tag, text)
+        if not pat:
+            continue
+        # Only touch the text between placeholders, so hiding the word
+        # "person" can't break a <PERSON_1> that is already there.
+        parts = _TAG_SPLIT.split(text)
+        if not whole_words and not any(pat.search(p) for p in parts[0::2]):
+            pat = value_pattern(value, bounded=False)
+        parts[0::2] = [pat.sub(tag, p) for p in parts[0::2]]
+        text = "".join(parts)
     return text
+
+
+_TAG_SPLIT = re.compile(r"(<[A-Z_]+_\d+>)")
+
+
+def term_pattern(term):
+    """Regex for a word the user asked to hide, across any spacing or line break.
+
+    Arabic glues "and", "to", "by" to the next word, so those single letters
+    may stand in front of an Arabic term.
+    """
+    body = r"\s+".join(re.escape(w) for w in term.split())
+    before = r"(?<!\w)"
+    if re.match(r"[\u0600-\u06ff]", term):
+        before = r"(?:(?<!\w)|(?<=\b[وفبلك])|(?<=\b[وف][بلك])|(?<=\bال)|(?<=\bلل))"
+    return before + body + r"(?!\w)"
 
 
 def detect_and_mask(text, req):
@@ -457,7 +466,7 @@ def detect_and_mask(text, req):
         )
 
     entities = [e for e in (req.get("entities") or DEFAULT_ENTITIES) if e in ALL_ENTITIES]
-    terms = [t.strip() for t in (req.get("custom_terms") or []) if t and t.strip()]
+    terms = [normalize_text(t).strip() for t in (req.get("custom_terms") or []) if t and normalize_text(t).strip()]
 
     # Review step: what the user unticked stays visible, what they added is hidden.
     for v in req.get("keep") or []:
@@ -478,7 +487,7 @@ def detect_and_mask(text, req):
                 patterns=[
                     Pattern(
                         "custom_terms",
-                        r"(?i)(?<!\w)(?:" + "|".join(re.escape(t) for t in sorted(terms, key=len, reverse=True)) + r")(?!\w)",
+                        r"(?i)(?:" + "|".join(term_pattern(t) for t in sorted(terms, key=len, reverse=True)) + r")",
                         1.0,
                     )
                 ],
@@ -487,6 +496,8 @@ def detect_and_mask(text, req):
         if "CUSTOM" not in entities:
             entities.append("CUSTOM")
 
+    # Same length as text, so positions found in one are valid in the other.
+    original, text = text, ascii_digits(text)
     results = ANALYZER.analyze(
         text=text,
         language="en",
@@ -499,6 +510,7 @@ def detect_and_mask(text, req):
     # with a currency next to it.
     results = [relabel_account(text, r) for r in results]
     results = [r for r in results if not looks_like_amount(text, r)]
+    results = [r for r in results if not is_amount_cells(text, r)]
     results = [r for r in results
                if not (r.entity_type in ("PHONE_NUMBER", "LB_PHONE") and phone_is_amount_cell(text, r))]
     results = [r for r in results
@@ -511,6 +523,7 @@ def detect_and_mask(text, req):
         results = clean_person_spans(text, results)
         results = propagate_names(text, results, CODEBOOK.get("PERSON", {}).keys())
 
+    text = original
     if KEEP:
         results = [r for r in results if _key(text[r.start:r.end]) not in KEEP]
 

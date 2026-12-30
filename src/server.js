@@ -87,6 +87,8 @@ class Worker {
         msg.ok ? p.resolve(msg.result) : p.reject(new Error(msg.error));
       }
     });
+    // Writing to a worker that has just died must not take the server down too.
+    this.proc.stdin.on("error", (err) => log(`could not reach the worker: ${err.message}`));
     // Worker logs go to our stderr (Claude Desktop's MCP log), never to stdout.
     this.proc.stderr.on("data", (d) => process.stderr.write(d));
     this.proc.on("error", (err) => {
@@ -277,9 +279,9 @@ export function createServer(worker) {
           flatten,
         });
         return {
-          // Short summary only. The masked text and the review list (which
+          // Short summary only, without the file name (it can hold a name). The masked text and the review list (which
           // holds real values, for the panel only) travel in structuredContent.
-          content: [{ type: "text", text: `Redacted ${result.total} item(s) from ${result.source}.` }],
+          content: [{ type: "text", text: `Redacted ${result.total} item(s).` }],
           structuredContent: result,
         };
       } catch (err) {
