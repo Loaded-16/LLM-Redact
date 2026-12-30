@@ -5,7 +5,8 @@ import { AppBridge, PostMessageTransport } from "@modelcontextprotocol/ext-apps/
 
 window.hostLog = { messages: [], modelContext: [], toolCalls: [] };
 
-window.startHost = async (panelHtml, theme) => {
+window.startHost = async (panelHtml, theme, openResult) => {
+  document.getElementById("panel")?.remove(); // like leaving the chat and coming back
   const iframe = document.createElement("iframe");
   iframe.setAttribute("sandbox", "allow-scripts allow-forms");
   iframe.style.cssText = "width:640px;height:1200px;border:0;display:block";
@@ -35,6 +36,8 @@ window.startHost = async (panelHtml, theme) => {
     if (height) iframe.style.height = `${Math.ceil(height)}px`;
   };
 
+  // Like Claude: the result of open_redactor is handed over again on every load.
+  bridge.oninitialized = () => { if (openResult) bridge.sendToolResult(openResult); };
   await bridge.connect(new PostMessageTransport(iframe.contentWindow, iframe.contentWindow));
   iframe.srcdoc = panelHtml;
 };

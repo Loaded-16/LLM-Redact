@@ -27686,6 +27686,7 @@ var require_dist = __commonJS({
 
 // src/server.js
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -37510,7 +37511,7 @@ var Worker = class {
   start() {
     const python = findPython();
     const script = path.join(ROOT, "worker", "worker.py");
-    log(`starting worker: ${python} ${script}`);
+    log("starting worker");
     this.proc = spawn(python, [script], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
     let buffer = "";
     let resolveReady;
@@ -37548,11 +37549,24 @@ var Worker = class {
         msg.ok ? p2.resolve(msg.result) : p2.reject(new Error(msg.error));
       }
     });
-    this.proc.stdin.on("error", (err) => log(`could not reach the worker: ${err.message}`));
-    this.proc.stderr.on("data", (d2) => process.stderr.write(d2));
+    this.proc.stdin.on("error", (err) => log(`could not reach the worker: ${err.code ?? "closed"}`));
+    let errBuf = "";
+    let hidden = false;
+    this.proc.stderr.setEncoding("utf8");
+    this.proc.stderr.on("data", (d2) => {
+      const lines = (errBuf + d2).split("\n");
+      errBuf = lines.pop().slice(0, 1e4);
+      for (const line of lines) {
+        if (/^\[redactor( models)?\] /.test(line)) process.stderr.write(line + "\n");
+        else if (line.trim() && !hidden) {
+          hidden = true;
+          log("a library printed messages (not shown here, they can contain file paths)");
+        }
+      }
+    });
     this.proc.on("error", (err) => {
-      log(`could not start worker: ${err.message}`);
-      rejectReady(new Error(`Could not start Python (${python}). Run the setup script first.`));
+      log(`could not start worker: ${err.code ?? "unknown error"}`);
+      rejectReady(new Error(`Could not start Python. Run the setup script first.`));
     });
     this.proc.on("exit", (code) => {
       log(`worker exited (${code})`);
@@ -37584,7 +37598,7 @@ var Worker = class {
 };
 function loadPanelHtml() {
   const file2 = path.join(ROOT, "dist", "panel.html");
-  if (!existsSync(file2)) throw new Error(`Panel not built: ${file2}`);
+  if (!existsSync(file2)) throw new Error("Panel not built. Run the setup script again.");
   return readFileSync(file2, "utf8");
 }
 var uploads = /* @__PURE__ */ new Map();
@@ -37592,6 +37606,24 @@ var UPLOAD_TTL_MS = 10 * 60 * 1e3;
 function sweepUploads() {
   const now = Date.now();
   for (const [id, u2] of uploads) if (now - u2.at > UPLOAD_TTL_MS) uploads.delete(id);
+}
+var panels = /* @__PURE__ */ new Map();
+var MAX_PANELS = 8;
+var epoch = randomUUID();
+var FORGOTTEN = "Everything was forgotten with Forget all, so this panel was cleared. Redact it again.";
+function openPanel() {
+  const id = `panel_${randomUUID()}`;
+  panels.set(id, { state: null, file: null });
+  while (panels.size > MAX_PANELS) panels.delete(panels.keys().next().value);
+  return id;
+}
+function usePanel(id) {
+  const p2 = id && panels.get(id);
+  if (p2) {
+    panels.delete(id);
+    panels.set(id, p2);
+  }
+  return p2 || null;
 }
 var errorResult = (err) => ({
   isError: true,
@@ -37618,14 +37650,15 @@ function createServer(worker) {
       inputSchema: {},
       _meta: { ui: { resourceUri: PANEL_URI } }
     },
-    async () => ({
-      content: [
-        {
-          type: "text",
-          text: "The private redaction panel is open. Wait for the user to send the redacted content into the chat. In that content, placeholders such as <PERSON_1> or <EMAIL_ADDRESS_2> stand for hidden details. Keep every placeholder exactly as written in your replies, never guess what it stands for, and do not ask the user to reveal it."
-        }
-      ]
-    })
+    async () => {
+      const instructions = "The private redaction panel is open. Wait for the user to send the redacted content into the chat. In that content, placeholders such as <PERSON_1> or <EMAIL_ADDRESS_2> stand for hidden details. Keep every placeholder exactly as written in your replies, never guess what it stands for, and do not ask the user to reveal it.";
+      const panel_id = openPanel();
+      return {
+        content: [{ type: "text", text: instructions }],
+        structuredContent: { panel_id, instructions },
+        _meta: { panel_id }
+      };
+    }
   );
   const appOnly = { ui: { resourceUri: PANEL_URI, visibility: ["app"] } };
   K3(
@@ -37657,7 +37690,7 @@ function createServer(worker) {
           throw new Error("File is larger than 10 MB.");
         }
         u2.parts[index] = data;
-        const received = u2.parts.filter(Boolean).length;
+        const received = u2.parts.filter((p2) => p2 !== void 0).length;
         return {
           content: [{ type: "text", text: `Received part ${index + 1} of ${total}.` }],
           structuredContent: { received, total }
@@ -37682,22 +37715,34 @@ function createServer(worker) {
         custom_terms: external_exports.array(external_exports.string()).optional(),
         keep: external_exports.array(external_exports.string()).optional(),
         remove_images: external_exports.boolean().optional(),
-        flatten: external_exports.boolean().optional()
+        flatten: external_exports.boolean().optional(),
+        panel_id: external_exports.string().max(64).optional(),
+        reuse_file: external_exports.boolean().optional(),
+        epoch: external_exports.string().max(64).optional()
       },
       _meta: appOnly
     },
-    async ({ text, file_name, file_b64, upload_id, entities, custom_terms, keep, remove_images, flatten }) => {
+    async ({ text, file_name, file_b64, upload_id, entities, custom_terms, keep, remove_images, flatten, panel_id, reuse_file, epoch: known }) => {
+      const started = epoch;
       try {
+        if (known && known !== epoch) throw new Error(FORGOTTEN);
+        const panel = usePanel(panel_id);
+        if (reuse_file) {
+          if (!panel?.file) throw new Error("That file is no longer in memory. Please add it again.");
+          file_name = panel.file.name;
+          file_b64 = panel.file.b64;
+        }
         if (upload_id) {
           const u2 = uploads.get(upload_id);
           uploads.delete(upload_id);
           if (!u2) throw new Error("Upload not found or expired. Please add the file again.");
-          if (u2.parts.filter(Boolean).length !== u2.total) throw new Error("Upload is incomplete. Please add the file again.");
+          if (u2.parts.filter((p2) => p2 !== void 0).length !== u2.total) throw new Error("Upload is incomplete. Please add the file again.");
           file_b64 = u2.parts.join("");
         }
         if (file_b64 && file_b64.length * 3 / 4 > MAX_FILE_BYTES) {
           throw new Error("File is larger than 10 MB.");
         }
+        if (panel) panel.file = file_b64 ? { name: file_name, b64: file_b64 } : null;
         const result = await worker.request("redact", {
           text,
           file_name,
@@ -37708,6 +37753,7 @@ function createServer(worker) {
           remove_images,
           flatten
         });
+        if (started !== epoch) throw new Error(FORGOTTEN);
         return {
           // Short summary only, without the file name (it can hold a name). The masked text and the review list (which
           // holds real values, for the panel only) travel in structuredContent.
@@ -37717,6 +37763,39 @@ function createServer(worker) {
       } catch (err) {
         return errorResult(err);
       }
+    }
+  );
+  K3(
+    server,
+    "save_panel_state",
+    {
+      title: "Remember the panel",
+      description: "Panel-only. Keeps what the panel shows in memory, for when the chat is opened again.",
+      inputSchema: { panel_id: external_exports.string().max(64), state: external_exports.string().max(12e6), epoch: external_exports.string().max(64) },
+      _meta: appOnly
+    },
+    async ({ panel_id, state, epoch: known }) => {
+      if (known !== epoch) return { content: [{ type: "text", text: "Not kept." }], structuredContent: { kept: false, forgotten: true } };
+      const panel = usePanel(panel_id);
+      if (panel) panel.state = state;
+      return { content: [{ type: "text", text: "Kept." }], structuredContent: { kept: !!panel } };
+    }
+  );
+  K3(
+    server,
+    "load_panel_state",
+    {
+      title: "Bring the panel back",
+      description: "Panel-only. Returns what the panel showed before the chat was left.",
+      inputSchema: { panel_id: external_exports.string().max(64) },
+      _meta: appOnly
+    },
+    async ({ panel_id }) => {
+      const panel = usePanel(panel_id);
+      return {
+        content: [{ type: "text", text: "Done." }],
+        structuredContent: { known: !!panel, state: panel?.state ?? null }
+      };
     }
   );
   K3(
@@ -37740,20 +37819,69 @@ function createServer(worker) {
       }
     }
   );
+  K3(
+    server,
+    "mark_document_sent",
+    {
+      title: "Allow Claude to read a document",
+      description: "Panel-only. Records that the user pressed Send for a redacted document.",
+      inputSchema: { doc_id: external_exports.string(), sent: external_exports.boolean().optional() },
+      _meta: appOnly
+    },
+    async ({ doc_id, sent = true }) => {
+      try {
+        const r2 = await worker.request("doc_sent", { doc_id, sent });
+        return { content: [{ type: "text", text: "Recorded." }], structuredContent: r2 };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+  K3(
+    server,
+    "save_redacted_copy",
+    {
+      title: "Save the redacted copy",
+      description: "Panel-only. Saves a redacted document on the user's computer.",
+      inputSchema: { doc_id: external_exports.string() },
+      _meta: appOnly
+    },
+    async ({ doc_id }) => {
+      try {
+        const r2 = await worker.request("doc_save", { doc_id });
+        return { content: [{ type: "text", text: "Saved." }], structuredContent: r2 };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
   server.registerTool(
     "read_redacted_document",
     {
       title: "Read a redacted document",
-      description: "Reads a PDF that the user redacted in the private redaction panel, given the document id they sent (it looks like doc_xxxxxxxxxxxx). Returns each page as an image, so you can see the layout, plus the page's redacted text. Hidden details appear as placeholders such as <PERSON_1>: keep them exactly as written and never guess what they stand for. Read up to 8 pages per call; use start_page for longer documents.",
+      description: "Reads a PDF or Word file that the user redacted in the private redaction panel and sent, given the document id they sent (it looks like doc_xxxxxxxxxxxx). A PDF comes back as page images plus redacted text, up to 8 pages per call (start_page for the rest). A Word file comes back as numbered paragraphs such as [12], with tracked changes and comments spelled out (start_paragraph for the rest). Hidden details appear as placeholders such as <PERSON_1>: keep them exactly as written and never guess what they stand for.",
       inputSchema: {
         doc_id: external_exports.string().describe("The document id from the user's message"),
-        start_page: external_exports.number().int().min(1).optional().describe("First page to read (default 1)"),
-        max_pages: external_exports.number().int().min(1).max(8).optional().describe("Pages to read (default 8)")
+        start_page: external_exports.number().int().min(1).optional().describe("PDF: first page to read (default 1)"),
+        max_pages: external_exports.number().int().min(1).max(8).optional().describe("PDF: pages to read (default 8)"),
+        start_paragraph: external_exports.number().int().min(1).optional().describe("Word: first paragraph number to read (default 1)")
       }
     },
-    async ({ doc_id, start_page = 1, max_pages = 8 }) => {
+    async ({ doc_id, start_page = 1, max_pages = 8, start_paragraph = 1 }) => {
       try {
         const info = await worker.request("doc_info", { doc_id, require_verified: true });
+        if (info.kind === "docx") {
+          const r2 = await worker.request("doc_text", { doc_id, start: start_paragraph, require_verified: true });
+          return {
+            content: [
+              {
+                type: "text",
+                text: `"${r2.name}", a Word file redacted on the user's computer. <TYPE_n> placeholders mark hidden details. Each line starts with its paragraph number; pictures are not included.` + (r2.next ? ` Call again with start_paragraph=${r2.next} for the rest.` : "")
+              },
+              { type: "text", text: r2.text || "(no paragraphs from there on)" }
+            ]
+          };
+        }
         const last = Math.min(info.pages, start_page + max_pages - 1);
         if (start_page > info.pages) throw new Error(`The document has ${info.pages} page(s).`);
         const content = [
@@ -37811,7 +37939,7 @@ ${r2.text}` });
         const stats = await worker.request("stats");
         return {
           content: [{ type: "text", text: "Presidio is ready." }],
-          structuredContent: { ...info, ...stats }
+          structuredContent: { ...info, ...stats, epoch }
         };
       } catch (err) {
         return errorResult(err);
@@ -37829,8 +37957,11 @@ ${r2.text}` });
     },
     async () => {
       try {
+        epoch = randomUUID();
+        for (const p2 of panels.values()) p2.state = p2.file = null;
+        uploads.clear();
         const result = await worker.request("reset");
-        return { content: [{ type: "text", text: "Codebook cleared." }], structuredContent: result };
+        return { content: [{ type: "text", text: "Codebook cleared." }], structuredContent: { ...result, epoch } };
       } catch (err) {
         return errorResult(err);
       }
@@ -37852,7 +37983,7 @@ async function main() {
   process.stdin.on("close", shutdown);
 }
 main().catch((err) => {
-  log(`fatal: ${err.stack || err.message}`);
+  log(`fatal: ${err.code ?? err.name}`);
   process.exit(1);
 });
 export {

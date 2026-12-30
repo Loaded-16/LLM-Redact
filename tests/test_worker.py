@@ -15,6 +15,7 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.environ["REDACTOR_STORE"] = tempfile.mkdtemp(prefix="redactor-store-")
+os.environ["REDACTOR_STATE"] = tempfile.mkdtemp(prefix="redactor-state-")
 WORKER = os.path.join(ROOT, "worker", "worker.py")
 
 # Wrapper that blocks and logs any network connection attempt, then runs the worker.
@@ -40,6 +41,13 @@ def check(name, cond, detail=""):
     print(("PASS " if cond else "FAIL ") + name + ("" if cond else f"  -> {detail}"))
 
 
+def restart_numbers():
+    """Numbers carry on after a reset in real use (see test_docx.py); most tests here count from 1."""
+    path = os.path.join(os.environ["REDACTOR_STATE"], "counters.json")
+    if os.path.exists(path):
+        os.remove(path)
+
+
 class Worker:
     def __init__(self):
         self.err = tempfile.TemporaryFile(mode="w+")
@@ -53,6 +61,8 @@ class Worker:
         self.n = 0
 
     def call(self, op, **kw):
+        if op == "reset":
+            restart_numbers()
         self.n += 1
         self.p.stdin.write(json.dumps({"id": self.n, "op": op, **kw}) + "\n")
         self.p.stdin.flush()
@@ -338,7 +348,7 @@ def main():
     from make_test_pdf import build_statement
     stmt = os.path.join(tempfile.mkdtemp(), "statement.pdf")
     build_statement(stmt)
-    wk.op_reset({})
+    restart_numbers(); wk.op_reset({})
     res = wk.op_redact({"file_name": "statement.pdf", "file_b64": b64(open(stmt, "rb").read())})
     sdoc = wk.DOCS.get(res["pdf"]["doc_id"])
     layer = " ".join(p.get_text() for p in pymupdf.open(stream=sdoc["pdf"], filetype="pdf"))
@@ -367,8 +377,8 @@ def main():
     try:
         wk.op_doc_page({"doc_id": res["pdf"]["doc_id"], "page": 1, "require_verified": True})
         blocked = False
-    except ValueError:
-        blocked = True
+    except ValueError as e:
+        blocked = "did not pass" in str(e)
     check("a document that fails the check can't be read by Claude", blocked)
     check("...but the panel can still preview it", bool(wk.op_doc_page({"doc_id": res["pdf"]["doc_id"], "page": 1})["png_b64"]))
 
@@ -400,15 +410,21 @@ def main():
     r2 = w.call("redact", text="New code QW-12.", custom_terms=["QW-12"])["result"]
     check("review: placeholder numbers are never reused", re.findall(r"<CUSTOM_\d+>", r2["masked"]) == ["<CUSTOM_2>"] and tags == ["<CUSTOM_1>"], (tags, r2["masked"]))
     r = w.call("redact", text="Later, Sami Market called again.")["result"]
-    check("review: a kept value stays visible in later messages", "Sami Market" in r["masked"] or "Sami" in r["masked"], r["masked"])
+    check("review: a value kept in one item is hidden again in the next", "Sami" not in r["masked"], r["masked"])
+    old = w.call("redact", text="Karim Aoun approved the first memo.")["result"]["masked"]
+    kept = w.call("redact", text="Karim Aoun approved the first memo.", keep=["Karim Aoun"])["result"]["masked"]
+    nxt = w.call("redact", text="Second document: Karim Aoun owes money to Lina Azar.")["result"]["masked"]
+    check("review: an unticked name shows in that item only", "Karim Aoun" in kept and "Karim" not in nxt and "Aoun" not in nxt, (kept, nxt))
+    check("review: a placeholder given out before the untick still restores",
+          w.call("restore", text=old + nxt)["result"]["restored"] == "Karim Aoun approved the first memo.Second document: Karim Aoun owes money to Lina Azar.", (old, nxt))
     r = w.call("redact", text="Ask Sami Market.", custom_terms=[shop])["result"]
     check("review: adding a kept value again hides it", "Sami" not in r["masked"], r["masked"])
     w.call("reset")
     r = w.call("redact", text="Order from Sami Market for Rami Haddad.")["result"]
-    check("review: Forget all clears the kept list", "Rami" not in r["masked"])
+    check("review: Forget all starts clean", "Rami" not in r["masked"])
 
     # --- flatten: the file keeps no text layer ---
-    wk.op_reset({})
+    restart_numbers(); wk.op_reset({})
     res = wk.op_redact({"file_name": "brief.pdf", "file_b64": b64(open(src, "rb").read()), "flatten": True})
     fdoc = wk.DOCS.get(res["pdf"]["doc_id"])
     flat = pymupdf.open(stream=fdoc["pdf"], filetype="pdf")
@@ -426,7 +442,7 @@ def main():
             pg = scan.new_page(width=p.rect.width, height=p.rect.height)
             pg.insert_image(pg.rect, stream=p.get_pixmap(dpi=150).tobytes("png"))
         scan.save(scan_path)
-        wk.op_reset({})
+        restart_numbers(); wk.op_reset({})
         res = wk.op_redact({"file_name": "scan.pdf", "file_b64": b64(open(scan_path, "rb").read())})
         sdoc = wk.DOCS.get(res["pdf"]["doc_id"])
         check("ocr: scanned PDF redacted and verified", res["pdf"]["verified"] and res["pdf"]["ocr_pages"] == 1, res["pdf"])
@@ -463,6 +479,7 @@ def main():
 
     # GLiNER with a stand-in model, in a fresh engine
     env = dict(os.environ, REDACTOR_NER="gliner", PYTHONPATH=os.path.join(ROOT, "tests", "stubs"))
+    restart_numbers()
     probe = subprocess.run([sys.executable, "-c", (
         "import sys, io, contextlib, json; sys.path.insert(0, 'worker')\n"
         "with contextlib.redirect_stdout(io.StringIO()):\n    import worker\n"
@@ -480,6 +497,22 @@ def main():
     # --- stats / reset ---
     held = w.call("stats")["result"]["values_held"]
     check("stats: codebook populated", held > 0, held)
+    # Two people with one surname, over several texts (found on the Mac 2026-12-30).
+    w.call("reset")
+    tag = lambda r: re.findall(r"<PERSON_\d+>", r["result"]["masked"])
+    a = w.call("redact", text="Rami Haddad called about the contract.")
+    b = w.call("redact", text="Mr Haddad agreed to the terms.")
+    c = w.call("redact", text="Maya Joseph Haddad replied to the client.")
+    check("surname: alone, it follows the only person who has it", tag(a) == tag(b), (a, b))
+    check("surname: a second person gets their own placeholder", len(tag(c)) == 1 and tag(c) != tag(a), (a, c))
+    d = w.call("redact", text="Rami Haddad will brief Maya Joseph Haddad. Haddad signs.")
+    check("surname: once shared, it stands on its own", len(set(tag(d))) == 3 and tag(d)[:2] == tag(a) + tag(c), d)
+    back = w.call("restore", text=" / ".join([a["result"]["masked"], c["result"]["masked"], d["result"]["masked"]]))["result"]["restored"]
+    check("surname: everyone restores to the right name", back == "Rami Haddad called about the contract. / Maya Joseph Haddad replied to the client. / "
+          "Rami Haddad will brief Maya Joseph Haddad. Haddad signs.", back)
+    e = w.call("redact", text="HADDAD and Haddad again.")
+    check("surname: another spelling keeps the same placeholder", set(tag(e)) == {tag(d)[2]}, e)
+
     w.call("reset")
     check("reset: codebook cleared", w.call("stats")["result"]["values_held"] == 0)
     r = w.call("restore", text="<PERSON_1>")
@@ -488,6 +521,11 @@ def main():
     stderr = w.close()
     check("privacy: no network connection attempted", "NETWORK_ATTEMPT" not in stderr,
           [l for l in stderr.splitlines() if "NETWORK_ATTEMPT" in l][:3])
+
+    probe = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, 'worker'); import worker, warnings; warnings.warn('at /Users/someone/x')"],
+                           capture_output=True, text=True, cwd=ROOT)
+    check("privacy: a library warning is logged without its path",
+          "library warning: UserWarning" in probe.stderr and "/Users/" not in probe.stderr and str(ROOT) not in probe.stderr, probe.stderr[-400:])
 
     print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
     sys.exit(1 if FAIL else 0)

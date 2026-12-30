@@ -4,13 +4,17 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SERVER = path.join(ROOT, "dist", "server.js");
+const temp = (name) => mkdtempSync(path.join(os.tmpdir(), `redactor-${name}-`));
+process.env.REDACTOR_STORE = temp("store");
+process.env.REDACTOR_STATE = temp("state");
+process.env.REDACTOR_SAVE_DIR = path.join(temp("save-jhaddad"), "LLM-Redact");
 let pass = 0;
 let fail = 0;
 const check = (name, cond, detail = "") => {
@@ -30,6 +34,8 @@ async function connect(env = {}) {
     { capabilities: { extensions: { "io.modelcontextprotocol/ui": { mimeTypes: ["text/html;profile=mcp-app"] } } } },
   );
   await client.connect(transport);
+  client.log = "";
+  transport.stderr?.on("data", (d) => (client.log += d));
   return client;
 }
 
@@ -55,11 +61,11 @@ async function main() {
   // tools
   const { tools } = await client.listTools();
   const byName = Object.fromEntries(tools.map((t) => [t.name, t]));
-  check("lists 8 tools", tools.length === 8, tools.map((t) => t.name));
+  check("lists 12 tools", tools.length === 12, tools.map((t) => t.name));
   const visibleToModel = tools.filter((t) => (t._meta?.ui?.visibility ?? ["model", "app"]).includes("model"));
   check("Claude sees only open_redactor and read_redacted_document",
     JSON.stringify(visibleToModel.map((t) => t.name).sort()) === '["open_redactor","read_redacted_document"]', visibleToModel.map((t) => t.name));
-  for (const n of ["upload_chunk", "redact_content", "preview_page", "restore_content", "redactor_status", "reset_codebook"]) {
+  for (const n of ["upload_chunk", "redact_content", "preview_page", "restore_content", "redactor_status", "reset_codebook", "mark_document_sent", "save_redacted_copy", "save_panel_state", "load_panel_state"]) {
     check(`${n} is app-only`, JSON.stringify(byName[n]?._meta?.ui?.visibility) === '["app"]', byName[n]?._meta);
   }
   check("open_redactor links the panel", byName.open_redactor?._meta?.ui?.resourceUri === "ui://presidio-redactor/panel.html");
@@ -76,6 +82,10 @@ async function main() {
   modelVisible.push(...open.content);
   check("open_redactor tells Claude to keep placeholders", open.content[0].text.includes("Keep every placeholder"));
 
+  const pid = open.structuredContent?.panel_id;
+  check("open_redactor gives the panel a random id and nothing else new",
+    /^panel_[0-9a-f-]{36}$/.test(pid) && Object.keys(open.structuredContent).sort().join() === "instructions,panel_id" && open.structuredContent.instructions === open.content[0].text, open);
+  modelVisible.push({ type: "text", text: JSON.stringify(open.structuredContent) });
   // status (waits for spaCy)
   const t0 = Date.now();
   const st = await client.callTool({ name: "redactor_status", arguments: {} });
@@ -156,6 +166,10 @@ async function main() {
   check("pdf: redacted in place and verified", doc?.verified === true && /^doc_[0-9a-f]{12}$/.test(doc.doc_id), pr.structuredContent?.pdf ?? pr.content);
   const prev = await client.callTool({ name: "preview_page", arguments: { doc_id: doc.doc_id, page: 1 } });
   check("pdf: panel preview is a PNG", Buffer.from(prev.structuredContent?.png_b64 ?? "", "base64").subarray(1, 4).toString() === "PNG");
+  const early = await client.callTool({ name: "read_redacted_document", arguments: { doc_id: doc.doc_id } });
+  modelVisible.push(early);
+  check("pdf: Claude is refused before Send", early.isError === true && /not sent/.test(early.content[0].text), early.content);
+  modelVisible.push(...(await client.callTool({ name: "mark_document_sent", arguments: { doc_id: doc.doc_id } })).content);
   const read = await client.callTool({ name: "read_redacted_document", arguments: { doc_id: doc.doc_id } });
   modelVisible.push(...read.content.filter((c) => c.type === "text"));
   const imgs = read.content.filter((c) => c.type === "image");
@@ -165,16 +179,70 @@ async function main() {
   const bogus = await client.callTool({ name: "read_redacted_document", arguments: { doc_id: "doc_000000000000" } });
   check("unknown document id: clear error", bogus.isError === true && /no longer available/.test(bogus.content[0].text), bogus.content);
 
+  // Word file redacted in place, read as numbered paragraphs
+  const py = path.join(ROOT, ".venv", "bin", "python");
+  const contract = path.join(temp("docx"), "contract.docx");
+  execFileSync(py, [path.join(ROOT, "tests", "make_test_docx.py"), contract]);
+  const docxSecrets = JSON.parse(execFileSync(py, ["-c", "import sys, json; sys.path.insert(0, 'tests'); import make_test_docx as m; print(json.dumps(m.SECRETS))"], { cwd: ROOT }));
+  const realName = "Project Cedar for Tarek Fares.docx";
+  await client.callTool({ name: "upload_chunk", arguments: { upload_id: "docx-upload-1", index: 0, total: 1, data: readFileSync(contract).toString("base64") } });
+  const wr = await client.callTool({ name: "redact_content", arguments: { upload_id: "docx-upload-1", file_name: realName } });
+  modelVisible.push(...wr.content);
+  const w = wr.structuredContent?.docx;
+  check("Word: redacted in place and verified", w?.verified === true, w ?? wr.content);
+  const wEarly = await client.callTool({ name: "read_redacted_document", arguments: { doc_id: w.doc_id } });
+  modelVisible.push(wEarly);
+  check("Word: Claude is refused before Send", wEarly.isError === true && /not sent/.test(wEarly.content[0].text), wEarly.content);
+  modelVisible.push(...(await client.callTool({ name: "mark_document_sent", arguments: { doc_id: w.doc_id } })).content);
+  const wRead = await client.callTool({ name: "read_redacted_document", arguments: { doc_id: w.doc_id } });
+  modelVisible.push(wRead);
+  check("Word: Claude reads numbered paragraphs, no pictures",
+    wRead.content.every((c) => c.type === "text") && wRead.content[1].text === w.preview && /^\[1\] \(heading 1\) /.test(w.preview), wRead.content);
+  const saved = await client.callTool({ name: "save_redacted_copy", arguments: { doc_id: w.doc_id } });
+  modelVisible.push(...saved.content);
+  check("Word: saved copy, path only for the panel", saved.structuredContent?.path?.endsWith(".docx") && saved.content[0].text === "Saved.", saved);
+  const broke = await client.callTool({ name: "redact_content", arguments: { file_name: "Tarek Fares.docx", file_b64: Buffer.from("Tarek Fares").toString("base64") } });
+  modelVisible.push(broke);
+  check("Word: a damaged file gives a clear error", broke.isError === true && /can't be opened/.test(broke.content[0].text), broke.content);
+
   // reset
   const rs = await client.callTool({ name: "reset_codebook", arguments: {} });
   modelVisible.push(...rs.content);
   const after = await client.callTool({ name: "restore_content", arguments: { text: "<PERSON_1>" } });
   check("reset: codebook cleared", JSON.stringify(after.structuredContent?.unresolved) === '["<PERSON_1>"]', after.structuredContent);
 
+  // panel memory and Forget all, in a server of its own so the numbering below isn't affected
+  const c2 = await connect({ REDACTOR_STATE: temp("state2"), REDACTOR_STORE: temp("store2") });
+  const pid2 = (await c2.callTool({ name: "open_redactor", arguments: {} })).structuredContent.panel_id;
+  const ep0 = (await c2.callTool({ name: "redactor_status", arguments: {} })).structuredContent.epoch;
+  const keepState = await c2.callTool({ name: "save_panel_state", arguments: { panel_id: pid2, state: '{"input":"Rami Haddad"}', epoch: ep0 } });
+  const loadState = await c2.callTool({ name: "load_panel_state", arguments: { panel_id: pid2 } });
+  modelVisible.push(...keepState.content, ...loadState.content);
+  check("panel state: comes back to the panel only", loadState.structuredContent.state === '{"input":"Rami Haddad"}' && !JSON.stringify(loadState.content).includes("Rami"), loadState);
+  const wrongId = await c2.callTool({ name: "load_panel_state", arguments: { panel_id: "panel_guess" } });
+  check("panel state: another id gets nothing", wrongId.structuredContent.known === false && wrongId.structuredContent.state === null, wrongId);
+  const running = c2.callTool({ name: "redact_content", arguments: { text: "Rami Haddad called Sara Khoury. ".repeat(400), panel_id: pid2, epoch: ep0 } });
+  await c2.callTool({ name: "reset_codebook", arguments: {} });
+  const cut = await running;
+  modelVisible.push(...cut.content);
+  check("Forget all: a redaction under way in another panel gives nothing back", cut.isError && /Forget all/.test(cut.content[0].text) && !cut.structuredContent.masked, cut);
+  const late = await c2.callTool({ name: "save_panel_state", arguments: { panel_id: pid2, state: '{"input":"Rami Haddad"}', epoch: ep0 } });
+  check("Forget all: a save from before it is refused", late.structuredContent.forgotten === true, late);
+  const held = await c2.callTool({ name: "redactor_status", arguments: {} });
+  check("Forget all: no value stays in the codebook either", held.structuredContent.values_held === 0 && held.structuredContent.epoch !== ep0, held);
+  const goneState = await c2.callTool({ name: "load_panel_state", arguments: { panel_id: pid2 } });
+  check("panel state: Forget all clears it", goneState.structuredContent.state === null, goneState);
+  await c2.close();
+
   // leak check
   const visibleText = JSON.stringify(modelVisible);
   const leaked = SECRETS.filter((s) => visibleText.includes(s));
   check("privacy: no real value in any model-readable content", leaked.length === 0, leaked);
+  const everything = [...docxSecrets.filter((s) => s !== "GPS"), "Project Cedar", "contract.docx", os.tmpdir(), ROOT];
+  const seen = everything.filter((s) => visibleText.toLowerCase().replaceAll("ceramic", "").includes(s.toLowerCase()));
+  check("privacy: no file name, path or Word secret in anything Claude can receive", seen.length === 0, seen);
+  const logged = [...SECRETS, ...everything].filter((s) => client.log.toLowerCase().includes(s.toLowerCase()));
+  check("privacy: none of it in the log either", client.log.length > 0 && logged.length === 0, logged);
 
   await client.close();
 
@@ -183,7 +251,7 @@ async function main() {
   const r = await broken.callTool({ name: "redactor_status", arguments: {} });
   check("missing Python: clear error, server stays up", r.isError === true && /setup/i.test(r.content[0].text), r.content);
   const again = await broken.listTools();
-  check("missing Python: still answers", again.tools.length === 8);
+  check("missing Python: still answers", again.tools.length === 12);
   await broken.close();
 
   console.log(`\n${pass} passed, ${fail} failed`);

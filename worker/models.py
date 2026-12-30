@@ -79,7 +79,7 @@ def add_gliner(analyzer):
         )
     except Exception as e:  # missing package or model: keep spaCy
         STATUS["gliner"] = "unavailable"
-        _log(f"GLiNER not loaded, using spaCy instead: {e}")
+        _log(f"GLiNER not loaded, using spaCy instead: {type(e).__name__}")
         return False
     analyzer.registry.add_recognizer(rec)
     analyzer.registry.remove_recognizer("SpacyRecognizer")
@@ -139,7 +139,7 @@ class ArabicPiiRecognizer(EntityRecognizer):
             try:
                 preds = self.pipe(chunk)
             except Exception as e:
-                _log(f"Arabic model failed on a passage: {e}")
+                _log(f"Arabic model failed on a passage: {type(e).__name__}")
                 continue
             for p in preds:
                 etype = map_arabic_label(p.get("entity_group") or p.get("entity") or "")
@@ -168,7 +168,7 @@ def add_arabic(analyzer, pipeline_factory=None):
         pipe = pipeline_factory()
     except Exception as e:
         STATUS["arabic"] = "unavailable"
-        _log(f"Arabic model not loaded: {e}")
+        _log(f"Arabic model not loaded: {type(e).__name__}")
         return False
     analyzer.registry.add_recognizer(ArabicPiiRecognizer(pipe))
     STATUS["arabic"] = "on"
