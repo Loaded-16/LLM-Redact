@@ -491,6 +491,22 @@ def main():
     # --- stats / reset ---
     held = w.call("stats")["result"]["values_held"]
     check("stats: codebook populated", held > 0, held)
+    # Two people with one surname, over several texts (found on the Mac 2026-12-30).
+    w.call("reset")
+    tag = lambda r: re.findall(r"<PERSON_\d+>", r["result"]["masked"])
+    a = w.call("redact", text="Rami Haddad called about the contract.")
+    b = w.call("redact", text="Mr Haddad agreed to the terms.")
+    c = w.call("redact", text="Maya Joseph Haddad replied to the client.")
+    check("surname: alone, it follows the only person who has it", tag(a) == tag(b), (a, b))
+    check("surname: a second person gets their own placeholder", len(tag(c)) == 1 and tag(c) != tag(a), (a, c))
+    d = w.call("redact", text="Rami Haddad will brief Maya Joseph Haddad. Haddad signs.")
+    check("surname: once shared, it stands on its own", len(set(tag(d))) == 3 and tag(d)[:2] == tag(a) + tag(c), d)
+    back = w.call("restore", text=" / ".join([a["result"]["masked"], c["result"]["masked"], d["result"]["masked"]]))["result"]["restored"]
+    check("surname: everyone restores to the right name", back == "Rami Haddad called about the contract. / Maya Joseph Haddad replied to the client. / "
+          "Rami Haddad will brief Maya Joseph Haddad. Haddad signs.", back)
+    e = w.call("redact", text="HADDAD and Haddad again.")
+    check("surname: another spelling keeps the same placeholder", set(tag(e)) == {tag(d)[2]}, e)
+
     w.call("reset")
     check("reset: codebook cleared", w.call("stats")["result"]["values_held"] == 0)
     r = w.call("restore", text="<PERSON_1>")
@@ -499,6 +515,11 @@ def main():
     stderr = w.close()
     check("privacy: no network connection attempted", "NETWORK_ATTEMPT" not in stderr,
           [l for l in stderr.splitlines() if "NETWORK_ATTEMPT" in l][:3])
+
+    probe = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, 'worker'); import worker, warnings; warnings.warn('at /Users/someone/x')"],
+                           capture_output=True, text=True, cwd=ROOT)
+    check("privacy: a library warning is logged without its path",
+          "library warning: UserWarning" in probe.stderr and "/Users/" not in probe.stderr and str(ROOT) not in probe.stderr, probe.stderr[-400:])
 
     print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
     sys.exit(1 if FAIL else 0)

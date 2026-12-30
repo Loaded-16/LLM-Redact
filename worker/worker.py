@@ -21,10 +21,16 @@ import json
 import os
 import re
 import sys
+import warnings
 
 # Keep stdout clean for the protocol: anything a library prints goes to stderr.
 _PROTOCOL_OUT = sys.stdout
 sys.stdout = sys.stderr
+
+# A library warning normally prints the path of the file it comes from, which
+# holds the Mac user name. Log only what kind of warning it was.
+warnings.showwarning = lambda message, category, *_args, **_kw: sys.stderr.write(
+    f"[redactor] library warning: {category.__name__}\n")
 
 # Stay fully offline: the email recognizer uses tldextract, which by default
 # downloads the public suffix list from the internet. Use the bundled copy.
@@ -38,7 +44,7 @@ from presidio_anonymizer import AnonymizerEngine, OperatorConfig  # noqa: E402
 from presidio_anonymizer.operators import Operator, OperatorType  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from names import NameListRecognizer, clean_person_spans, person_tag_for, propagate_names  # noqa: E402
+from names import NameListRecognizer, clean_person_spans, person_tag_for, propagate_names, split_shared_names  # noqa: E402
 from finance import (  # noqa: E402
     LabelledAccountRecognizer, FlexIbanRecognizer, LabelledIdRecognizer, LongDigitsRecognizer, TableColumnRecognizer,
     WrappedCardRecognizer, ascii_digits, follows_amount_word, follows_phone_label, is_amount_cells, is_plain_amount, normalize_text,
@@ -662,6 +668,9 @@ def detect_and_mask(text, req):
             # Numbers are never reused, not even after "Forget all" or a restart,
             # so an old placeholder can't restore to a different value.
             bucket[item.text] = f"<{item.entity_type}_{next_number(item.entity_type)}>"
+
+    if CODEBOOK.get("PERSON"):
+        split_shared_names(CODEBOOK["PERSON"], lambda: f"<PERSON_{next_number('PERSON')}>")
 
     # Pass 2: replace using the codebook.
     anonymized = ANONYMIZER.anonymize(

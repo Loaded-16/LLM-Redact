@@ -90,7 +90,22 @@ class Worker {
     // Writing to a worker that has just died must not take the server down too.
     this.proc.stdin.on("error", (err) => log(`could not reach the worker: ${err.code ?? "closed"}`));
     // Worker logs go to our stderr (Claude Desktop's MCP log), never to stdout.
-    this.proc.stderr.on("data", (d) => process.stderr.write(d));
+    // Only our own lines pass: what a library prints can hold a folder path
+    // (with the Mac user name) or a piece of the document.
+    let errBuf = "";
+    let hidden = false;
+    this.proc.stderr.setEncoding("utf8");
+    this.proc.stderr.on("data", (d) => {
+      const lines = (errBuf + d).split("\n");
+      errBuf = lines.pop().slice(0, 10_000);
+      for (const line of lines) {
+        if (/^\[redactor( models)?\] /.test(line)) process.stderr.write(line + "\n");
+        else if (line.trim() && !hidden) {
+          hidden = true;
+          log("a library printed messages (not shown here, they can contain file paths)");
+        }
+      }
+    });
     this.proc.on("error", (err) => {
       log(`could not start worker: ${err.code ?? "unknown error"}`);
       rejectReady(new Error(`Could not start Python. Run the setup script first.`));

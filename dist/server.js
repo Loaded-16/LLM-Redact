@@ -37549,7 +37549,20 @@ var Worker = class {
       }
     });
     this.proc.stdin.on("error", (err) => log(`could not reach the worker: ${err.code ?? "closed"}`));
-    this.proc.stderr.on("data", (d2) => process.stderr.write(d2));
+    let errBuf = "";
+    let hidden = false;
+    this.proc.stderr.setEncoding("utf8");
+    this.proc.stderr.on("data", (d2) => {
+      const lines = (errBuf + d2).split("\n");
+      errBuf = lines.pop().slice(0, 1e4);
+      for (const line of lines) {
+        if (/^\[redactor( models)?\] /.test(line)) process.stderr.write(line + "\n");
+        else if (line.trim() && !hidden) {
+          hidden = true;
+          log("a library printed messages (not shown here, they can contain file paths)");
+        }
+      }
+    });
     this.proc.on("error", (err) => {
       log(`could not start worker: ${err.code ?? "unknown error"}`);
       rejectReady(new Error(`Could not start Python. Run the setup script first.`));

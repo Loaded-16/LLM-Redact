@@ -101,7 +101,7 @@ def body():
         p(r("Picture "), drawing), p(chart), p(textbox),
         p(r("Attached: "), '<w:object><v:shape id="ole1" style="width:60pt;height:40pt"><v:imagedata r:id="rIdImg" o:title="Rami Haddad payroll"/></v:shape>'
           '<o:OLEObject Type="Embed" ProgID="Excel.Sheet.12" ShapeID="ole1" DrawAspect="Icon" ObjectID="_1" r:id="rIdOle"/></w:object>'.join(["<w:r>", "</w:r>"])),
-        '<w:sdt><w:sdtPr><w:alias w:val="Client Rami Haddad"/><w:tag w:val="client"/><w:dataBinding w:xpath="/a/b" w:storeItemID="{1}"/></w:sdtPr><w:sdtContent>', p(r("Client: Rami Haddad")), "</w:sdtContent></w:sdt>",
+        '<w:sdt><w:sdtPr><w:alias w:val="Client Rami Haddad"/><w:tag w:val="client"/><w:dataBinding w:xpath="/a/b" w:storeItemID="{11111111-2222-3333-4444-555555555555}"/></w:sdtPr><w:sdtContent>', p(r("Client: Rami Haddad")), "</w:sdtContent></w:sdt>",
         p('<w:commentRangeStart w:id="0"/>', r("Payment terms"), '<w:commentRangeEnd w:id="0"/><w:r><w:commentReference w:id="0"/></w:r>', r(" apply"),
           '<w:r><w:footnoteReference w:id="2"/></w:r><w:r><w:endnoteReference w:id="2"/></w:r>'),
         p(r("End of the agreement"), ppr='<w:pStyle w:val="HaddadBody"/>'),
@@ -154,13 +154,16 @@ def contract():
     parts["word/charts/_rels/chart1.xml.rels"] = (head + rel("rId1", OFFICE + "/package", "../embeddings/Payroll_Rami.xlsx") + "</Relationships>").encode()
     parts["word/_rels/settings.xml.rels"] = (head + rel("rId1", OFFICE + "/attachedTemplate", "file:///Users/jhaddad/Secret%20Template.dotx", ' TargetMode="External"') + "</Relationships>").encode()
     settings = parts["word/settings.xml"].decode()
-    at = settings.index(">", settings.index("<w:settings")) + 1
+    # Word is strict about the order inside settings: the template goes after the view options.
+    settings = settings.replace("<w:zoom ", '<w:zoom w:percent="100" ', 1) if "w:percent" not in settings else settings
+    after = ("linkStyles", "stylePaneFormatFilter", "trackRevisions", "documentProtection", "defaultTabStop")
+    at = min(settings.index(f"<w:{n}") for n in after if f"<w:{n}" in settings)
     parts["word/settings.xml"] = (settings[:at] + '<w:attachedTemplate xmlns:r="' + OFFICE + '" r:id="rId1"/>' + settings[at:]).encode()
     styles = parts["word/styles.xml"].decode()
     parts["word/styles.xml"] = styles.replace("</w:styles>", '<w:style w:type="paragraph" w:customStyle="1" w:styleId="HaddadBody"><w:name w:val="Haddad Body"/><w:basedOn w:val="Normal"/><w:rPr><w:color w:val="AA0000"/></w:rPr></w:style></w:styles>').encode()
     parts["word/_rels/document.xml.rels"] = parts["word/_rels/document.xml.rels"].replace(b"</Relationships>", (
         rel("rIdFn", OFFICE + "/footnotes", "footnotes.xml") + rel("rIdEn", OFFICE + "/endnotes", "endnotes.xml") + rel("rIdCm", OFFICE + "/comments", "comments.xml")
-        + rel("rIdPp", "http://schemas.microsoft.com/office/2011/relationships/people", "people.xml") + rel("rIdCx", OFFICE + "/customXml", "../customXml/item1.xml")
+        + rel("rIdPp", "http://schemas.microsoft.com/office/2011/relationships/people", "people.xml")
         + rel("rIdImg", OFFICE + "/image", "media/image9.jpg") + rel("rIdChart", OFFICE + "/chart", "charts/chart1.xml") + rel("rIdOle", OFFICE + "/package", "embeddings/Payroll_Rami.xlsx")
         + rel("rIdLink", OFFICE + "/hyperlink", "mailto:nadine@brandco.com?subject=Rami%20Haddad", ' TargetMode="External"') + "</Relationships>").encode())
     parts["_rels/.rels"] = parts["_rels/.rels"].replace(b"</Relationships>", (rel("rIdCp", OFFICE + "/custom-properties", "docProps/custom.xml") + "</Relationships>").encode())

@@ -223,20 +223,44 @@ def person_tag_for(value, person_bucket):
     """Reuse a person's placeholder when one name is clearly part of another.
 
     "Rami" after "Rami Haddad" (or the reverse) gets the same tag, but only when
-    exactly one known person matches, so two different Ramis stay apart.
+    exactly one known person matches, so two different Ramis stay apart. A
+    placeholder that already stands for a full name never takes a second one:
+    after "Rami Haddad" and "Haddad", "Maya Haddad" is a new person.
     """
-    low = value.lower()
-    words = [w.lower() for w in value.split()]
-    matches = set()
-    for known, tag in person_bucket.items():
-        k_words = [w.lower() for w in known.split()]
-        if len(words) == 1 and low in k_words and len(k_words) > 1:
-            matches.add(tag)
-        elif len(k_words) == 1 and len(words) > 1 and k_words[0] in words:
-            matches.add(tag)
-        elif known.lower() == low:
-            matches.add(tag)
+    words = value.lower().split()
+    by_name = [(known.lower().split(), tag) for known, tag in person_bucket.items()]
+    for k_words, tag in by_name:
+        if k_words == words:
+            return tag
+    if len(words) == 1:
+        matches = {tag for k_words, tag in by_name if len(k_words) > 1 and words[0] in k_words}
+    else:
+        full = {tag for k_words, tag in by_name if len(k_words) > 1}
+        matches = {tag for k_words, tag in by_name if len(k_words) == 1 and k_words[0] in words and tag not in full}
     return matches.pop() if len(matches) == 1 else None
+
+
+def split_shared_names(person_bucket, new_tag):
+    """Give a lone name its own placeholder once two known people carry it.
+
+    "Haddad" meant Rami Haddad until Maya Haddad turned up. From then on nobody
+    can tell which one is meant, and restoring it as "Rami Haddad" could put the
+    wrong person in. The old placeholder keeps its full name, so earlier
+    replies still restore.
+    """
+    owners = {}
+    for known, tag in person_bucket.items():
+        k_words = known.lower().split()
+        if len(k_words) > 1:
+            for w in k_words:
+                owners.setdefault(w, set()).add(tag)
+    own = {}
+    for known, tag in list(person_bucket.items()):
+        k_words = known.lower().split()
+        if len(k_words) == 1 and len(owners.get(k_words[0], ())) > 1 and tag in owners[k_words[0]]:
+            if k_words[0] not in own:
+                own[k_words[0]] = new_tag()
+            person_bucket[known] = own[k_words[0]]
 
 
 _NAME_WORD = re.compile(r"[^\W\d_](?:[^\W\d_]|['\u2019.-])*")
