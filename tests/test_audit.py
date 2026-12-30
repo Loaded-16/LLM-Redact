@@ -54,8 +54,11 @@ for t, kind in [("Call 03/123456", "LB_PHONE"), ("Tel: 01/234567", "LB_PHONE"), 
     m = text(t)
     check(f"hidden: {t!r}", f"<{kind}_1>" in m and not re.search(r"\d{4}|[٠-٩]", m.replace("5000", "")), m)
 for t in ["Hotel 70 000 000 LBP", "Mobile: 70 000 000 LBP", "Wire transfer\n70 123 456\n81 126 541\nfee",
-          "Dated 01/12/2026, period 03/2026", "Passport photos 12500 USD", "Account balance 1250000"]:
+          "Dated 01/12/2026, period 03/2026", "Passport photos 12500 USD", "Account balance 1250000", "Budget 71 234 567", "The balance is 151249997 today"]:
     check(f"left alone: {t!r}", text(t) == t, text(t))
+
+for t in ["Balance account no 1234567890", "Fee: call 03 123 456", "total 0012345678901", "My budget contact is 71 234 567"]:
+    check(f"still hidden near an amount word: {t!r}", not re.search(r"\d{3}", text(t)), text(t))
 
 # ---- labelled table columns ----
 m = text("Name\tAccount No\tBalance\nXx\t12345678\t9000000\nYy\t2233445566\t81126541")
@@ -178,10 +181,10 @@ env = dict(os.environ, REDACTOR_NER="gliner", PYTHONPATH=os.path.join(ROOT, "tes
 probe = subprocess.run([sys.executable, "-c", (
     "import sys, io, contextlib; sys.path.insert(0, 'worker')\n"
     "with contextlib.redirect_stdout(io.StringIO()):\n    import worker\n"
-    "sys.__stdout__.write(worker.op_redact({'text': 'Meet Xavier Qubain\\nWire\\n70 123 456\\n81 126 541\\nend'})['masked'])")],
+    "sys.__stdout__.write(worker.op_redact({'text': 'Meet Xavier Qubain\\nWire\\n70 123 456\\n81 126 541\\nbalance 151 249 997.'})['masked'])")],
     cwd=ROOT, env=env, capture_output=True, text=True)
 check("gliner: no unchecked card guesses on neighbouring amounts",
-      probe.stdout == "Meet <PERSON_1>\nWire\n70 123 456\n81 126 541\nend", probe.stdout or probe.stderr[-400:])
+      probe.stdout == "Meet <PERSON_1>\nWire\n70 123 456\n81 126 541\nbalance 151 249 997.", probe.stdout or probe.stderr[-400:])
 with open(os.path.join(ROOT, "requirements-arabic.txt")) as f:
     check("setup: PyTorch stays below 2.16", re.search(r"^torch>=[\d.]+,<2\.16$", f.read(), re.M))
 

@@ -40,7 +40,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from names import NameListRecognizer, clean_person_spans, person_tag_for, propagate_names  # noqa: E402
 from finance import (  # noqa: E402
     LabelledAccountRecognizer, FlexIbanRecognizer, LabelledIdRecognizer, LongDigitsRecognizer, TableColumnRecognizer,
-    WrappedCardRecognizer, ascii_digits, follows_phone_label, is_amount_cells, is_plain_amount, normalize_text,
+    WrappedCardRecognizer, ascii_digits, follows_amount_word, follows_phone_label, is_amount_cells, is_plain_amount, normalize_text,
     phone_is_amount_cell,
 )
 import secrets  # noqa: E402
@@ -301,6 +301,8 @@ def looks_like_amount(text, result):
     after = text[result.end:result.end + 8]
     if follows_phone_label(text, result.start) and re.match(rf"\W*{CURRENCY_RE.pattern[4:]}\W*\d", text[result.end:result.end + 20], re.I):
         return False  # "Phone: 71 234 567 USD 500": the currency belongs to the next number
+    if follows_amount_word(text, result.start, result.end):
+        return True
     before = text[max(0, result.start - 8):result.start]
     return bool(CURRENCY_RE.search(after) or CURRENCY_RE.search(before))
 
