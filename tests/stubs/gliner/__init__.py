@@ -39,6 +39,11 @@ class GLiNER:
         while start >= 0:
             out.append({"start": start, "end": start + len(name), "label": "person", "score": 0.95, "text": name})
             start = text.find(name, start + 1)
+        # The real model also reports the halves of a full name.
+        if "first name" in labels and "Sara Khoury" in text:
+            start = text.find("Sara Khoury")
+            out.append({"start": start, "end": start + 4, "label": "first name", "score": 0.9, "text": "Sara"})
+            out.append({"start": start + 5, "end": start + 11, "label": "last name", "score": 0.9, "text": "Khoury"})
         # Like the real model, guess at any label it is given.
         if "CREDIT_CARD" in labels and "70 123 456\n81 126 541" in text:
             start = text.find("70 123 456\n81 126 541")

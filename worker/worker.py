@@ -630,6 +630,12 @@ def detect_and_mask(text, req):
     text = original
     if KEEP:
         results = [r for r in results if _key(text[r.start:r.end]) not in KEEP]
+        # GLiNER also reports "Sara" and "Khoury" on their own: keeping the full
+        # name visible covers the pieces inside it, but not a "Khoury" elsewhere.
+        kept = [m.span() for v in KEEP if " " in v
+                for m in re.finditer(r"(?<!\w)" + r"\s+".join(map(re.escape, v.split())) + r"(?!\w)", text, re.I)]
+        results = [r for r in results if r.entity_type == "CUSTOM"
+                   or not any(a <= r.start and r.end <= b for a, b in kept)]
 
     before = sum(len(v) for v in CODEBOOK.values())
 

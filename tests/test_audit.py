@@ -202,6 +202,18 @@ probe = subprocess.run([sys.executable, "-c", (
     cwd=ROOT, env=env, capture_output=True, text=True)
 check("gliner: no unchecked card guesses on neighbouring amounts",
       probe.stdout == "Meet <PERSON_1>\nWire\n70 123 456\n81 126 541\nbalance 151 249 997.", probe.stdout or probe.stderr[-400:])
+fresh()
+probe = subprocess.run([sys.executable, "-c", (
+    "import sys, io, contextlib; sys.path.insert(0, 'worker')\n"
+    "with contextlib.redirect_stdout(io.StringIO()):\n    import worker\n"
+    "t = 'Ask Sara Khoury about it. Khoury called.'\n"
+    "worker.op_redact({'text': t})\n"
+    "sys.__stdout__.write(worker.op_redact({'text': t, 'keep': ['Sara Khoury']})['masked'] + '|')\n"
+    "sys.__stdout__.write(worker.op_redact({'text': t, 'custom_terms': ['Khoury'], 'keep': ['Sara Khoury']})['masked'])")],
+    cwd=ROOT, env=env, capture_output=True, text=True)
+got = probe.stdout.split("|")
+check("review: unticking a full name shows it, halves included", got[0].startswith("Ask Sara Khoury about it."), probe.stdout or probe.stderr[-400:])
+check("review: a word you asked to hide still wins", got[-1].count("<CUSTOM_") == 2, probe.stdout)
 with open(os.path.join(ROOT, "requirements-arabic.txt")) as f:
     check("setup: PyTorch stays below 2.16", re.search(r"^torch>=[\d.]+,<2\.16$", f.read(), re.M))
 
