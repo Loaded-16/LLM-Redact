@@ -53,4 +53,8 @@ class GLiNER:
             start = text.find("151 249 997")
             out.append({"start": start, "end": start + 11, "label": "passport number", "score": 0.48, "text": ""})
             out.append({"start": start, "end": start + 11, "label": "bank account number", "score": 0.44, "text": ""})
+        # And the heading "iban" for an IBAN.
+        if "iban" in labels and "name,iban" in text:
+            start = text.find("name,iban") + 5
+            out.append({"start": start, "end": start + 4, "label": "iban", "score": 0.8, "text": "iban"})
         return out

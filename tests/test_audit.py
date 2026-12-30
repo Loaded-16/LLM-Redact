@@ -212,6 +212,13 @@ probe = subprocess.run([sys.executable, "-c", (
     "sys.__stdout__.write(worker.op_redact({'text': t, 'custom_terms': ['Khoury'], 'keep': ['Sara Khoury']})['masked'])")],
     cwd=ROOT, env=env, capture_output=True, text=True)
 got = probe.stdout.split("|")
+fresh()
+head = subprocess.run([sys.executable, "-c", (
+    "import sys, io, contextlib; sys.path.insert(0, 'worker')\n"
+    "with contextlib.redirect_stdout(io.StringIO()):\n    import worker\n"
+    "sys.__stdout__.write(worker.op_redact({'text': 'name,iban\\nXavier Qubain,LB62 0999 0000 0001 0019 0122 9114'})['masked'])")],
+    cwd=ROOT, env=env, capture_output=True, text=True)
+check("gliner: the heading 'iban' stays, the IBAN itself is hidden", head.stdout == "name,iban\n<PERSON_1>,<IBAN_CODE_1>", head.stdout or head.stderr[-400:])
 check("review: unticking a full name shows it, halves included", got[0].startswith("Ask Sara Khoury about it."), probe.stdout or probe.stderr[-400:])
 check("review: a word you asked to hide still wins", got[-1].count("<CUSTOM_") == 2, probe.stdout)
 with open(os.path.join(ROOT, "requirements-arabic.txt")) as f:

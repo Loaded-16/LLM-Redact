@@ -229,6 +229,57 @@ async function main() {
   await f.locator("#docBox").waitFor({ state: "hidden" });
   check("Word: panel goes back to text for the next item", await f.locator("#textBox").isVisible() && (await f.locator("#send").textContent()) === "Send to chat");
 
+  // ---------- unapplied changes and earlier choices never leak (panel test 2026-12-30) ----------
+  const redactText = async (t) => {
+    await f.locator("#input").fill(t);
+    await f.locator("#redact").click();
+    await f.locator("#redactMsg.ok, #redactMsg.err").waitFor();
+  };
+  const isOff = async (...ids) => (await Promise.all(ids.map((i) => f.locator(i).isDisabled()))).every(Boolean);
+  const maskedText = () => f.locator("#masked").inputValue();
+  const apply = async () => { await f.locator("#apply").click(); await f.locator("#pendingMsg").waitFor({ state: "hidden" }); };
+  await redactText("Karim Aoun approved the first memo.");
+  await f.locator("#reviewList label", { hasText: "Karim Aoun" }).locator("input").uncheck();
+  check("review: sending waits for Apply after an untick", await isOff("#send", "#copyMasked") && await f.locator("#pendingMsg").isVisible());
+  await apply();
+  check("review: the unticked name shows in this item", (await maskedText()).includes("Karim Aoun") && !(await f.locator("#send").isDisabled()));
+  await f.locator("#input").fill("Another text by Karim Aoun");
+  await f.locator("#addTerm").fill("memo");
+  check("review: a word only typed blocks sending too", await isOff("#send", "#copyMasked"));
+  await apply();
+  check("review: Apply hides a typed word and stays on the item shown", /^Karim Aoun approved the first <CUSTOM_\d+>\.$/.test(await maskedText()), await maskedText());
+  await redactText("Second memo: Karim Aoun owes money to Lina Azar.");
+  check("review: the next item hides an earlier unticked name", !/Karim|Aoun|memo/.test(await maskedText()), await maskedText());
+  await f.locator("#addTerm").fill("money");
+  await f.locator("#addBtn").click();
+  const n1 = await page.evaluate(() => window.hostLog.messages.length);
+  check("review: a word added but not applied blocks sending", await isOff("#send", "#copyMasked"));
+  await f.locator("#send").evaluate((b) => { b.disabled = false; b.click(); });
+  await page.waitForTimeout(300);
+  check("review: even a forced click sends nothing", (await page.evaluate(() => window.hostLog.messages.length)) === n1);
+  await apply();
+  check("review: the added word is hidden after Apply", !(await maskedText()).includes("money"), await maskedText());
+  await f.locator("#terms").fill("Najjar, owes");
+  check("review: changing the always-hide words blocks sending until applied", await isOff("#send"));
+  await apply();
+  check("review: the new always-hide word is hidden", !(await maskedText()).includes("owes"), await maskedText());
+  const tryFile = async (name, data) => {
+    await f.locator("#picker").setInputFiles({ name, mimeType: "application/octet-stream", buffer: Buffer.from(data) });
+    await f.locator("#fileRow.show").waitFor();
+    await f.locator("#redact").click();
+    await f.locator("#redactMsg.err").waitFor();
+    const gone = await f.locator("#reviewStep").isHidden();
+    const msg = await f.locator("#redactMsg").textContent();
+    await f.locator("#clearFile").click();
+    return { gone, msg };
+  };
+  const broken = await tryFile("broken.docx", "this is not a Word file");
+  check("a failed file takes the previous result off the screen", broken.gone, broken);
+  const empty = await tryFile("empty.txt", "");
+  check("an empty file says it is empty", empty.gone && /empty/.test(empty.msg), empty);
+  await redactText("The call with Lina Azar is today.");
+  check("the panel works again after a failed file", /^The call with <PERSON_\d+> is today\.$/.test(await maskedText()) && !(await f.locator("#send").isDisabled()), await maskedText());
+
   // ---------- forget all (two-step, no popups) ----------
   await f.locator("#reset").click();
   check("first click only arms the reset", (await f.locator("#reset").textContent()).includes("Click again"));

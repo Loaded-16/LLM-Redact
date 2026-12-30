@@ -40,7 +40,11 @@ const SEND_HEADER =
 const $ = (id) => document.getElementById(id);
 let file = null; // { name, b64 }
 let lastInput = null; // what was redacted last, so the review can re-run it
+// keep: unticked, visible in the current item only. add: extra words to hide, for every item.
 const review = { keep: new Set(), add: new Set() };
+let dirty = false; // review or settings changed since the result on screen was made
+let busy = false; // a redaction or a send is running
+let sendOk = false; // the result on screen passed its checks
 let pdf = null; // { doc_id, name, pages, verified, page }
 let docx = null; // { doc_id, name, verified, preview, removed... }
 let ready = false;
@@ -93,7 +97,7 @@ function setHeld(n) {
 }
 
 function updateRedactButton() {
-  $("redact").disabled = !ready || (!file && !$("input").value.trim());
+  $("redact").disabled = busy || !ready || (!file && !$("input").value.trim());
 }
 
 async function copy(text, msgId) {
@@ -164,7 +168,50 @@ function clearFile() {
 
 // ---------- actions ----------
 
-async function redact() {
+// Nothing may leave the panel, by any button, while a change is waiting to be applied.
+function blocked() {
+  return busy || dirty || !!$("addTerm").value.trim();
+}
+
+function refreshActions() {
+  const pending = dirty || !!$("addTerm").value.trim();
+  $("send").disabled = blocked() || !sendOk;
+  for (const id of ["sendText", "copyMasked", "saveCopy"]) $(id).disabled = blocked();
+  $("apply").disabled = busy || !pending;
+  $("reviewBox").inert = busy;
+  $("pendingMsg").classList.toggle("hidden", !pending);
+  if (pending) $("reviewBox").open = true; // the Apply button lives there
+}
+
+function markChanged() {
+  dirty = true;
+  refreshActions();
+}
+
+const sameWord = (a, b) => a.toLowerCase() === b.toLowerCase();
+
+// Take the previous item off the screen, so it can't be sent by mistake for the new one.
+function clearResult() {
+  lastInput = pdf = docx = null;
+  sendOk = dirty = false;
+  $("masked").value = $("docText").value = "";
+  $("pageImg").removeAttribute("src");
+  $("reviewStep").classList.add("hidden");
+}
+
+// The Redact button: a new item, so nothing the user unticked earlier carries over.
+async function redactNew() {
+  if (busy) return;
+  const input = file ? { file } : { text: $("input").value };
+  if ($("addTerm").value.trim()) addMissed();
+  clearResult();
+  review.keep.clear();
+  await redact(input);
+}
+
+async function redact(input) {
+  busy = true;
+  refreshActions();
   $("redact").disabled = true;
   setMsg("redactMsg", "Redacting on your computer…");
   try {
@@ -172,12 +219,13 @@ async function redact() {
       entities: selectedEntities(),
       // Unticking in the review wins over the "always hide" box.
       custom_terms: [...new Set([...customTerms(), ...review.add])]
-        .filter((t) => ![...review.keep].some((k) => k.toLowerCase() === t.toLowerCase())),
+        .filter((t) => ![...review.keep].some((k) => sameWord(k, t))),
       keep: [...review.keep],
       remove_images: $("removeImages").checked,
       flatten: $("flatten").checked,
     };
-    if (file) {
+    if (input.file) {
+      const file = input.file;
       // Send the file in chunks: one stdio message is capped at 10 MB.
       const uploadId = newId();
       const total = Math.max(1, Math.ceil(file.b64.length / CHUNK));
@@ -190,10 +238,11 @@ async function redact() {
       setMsg("redactMsg", "Redacting on your computer… long documents can take up to a minute.");
       Object.assign(args, { file_name: file.name, upload_id: uploadId });
     } else {
-      args.text = $("input").value;
+      args.text = input.text;
     }
     const r = await call("redact_content", args);
-    lastInput = file ? { file } : { text: args.text };
+    lastInput = input;
+    dirty = false;
 
     $("masked").value = r.masked;
     renderReview(r.detections || []);
@@ -222,7 +271,9 @@ async function redact() {
   } catch (e) {
     setMsg("redactMsg", e.message, "err");
   } finally {
+    busy = false;
     updateRedactButton();
+    refreshActions();
   }
 }
 
@@ -233,7 +284,7 @@ function renderReview(rows) {
   list.innerHTML = "";
   const all = [...rows];
   for (const v of review.add) {
-    if (!rows.some((r) => r.value.toLowerCase() === v.toLowerCase())) all.push({ value: v, type: "CUSTOM", tag: "", count: 0, pending: true });
+    if (![...review.keep].some((k) => sameWord(k, v)) && !rows.some((r) => sameWord(r.value, v))) all.push({ value: v, type: "CUSTOM", tag: "", count: 0, pending: true });
   }
   for (const v of review.keep) {
     if (!rows.some((r) => r.value.toLowerCase() === v.toLowerCase())) all.push({ value: v, type: "", tag: "", count: 0, kept: true });
@@ -250,7 +301,7 @@ function renderReview(rows) {
     val.title = row.value;
     const meta = document.createElement("span");
     meta.className = "meta";
-    meta.textContent = row.kept ? "kept visible" : row.pending ? "will be added" :
+    meta.textContent = row.kept ? "kept visible" : row.pending ? "not found in this item" :
       `${LABELS[row.type] || row.type} · ${row.tag}${row.count > 1 ? ` · ×${row.count}` : ""}`;
     cb.addEventListener("change", () => {
       const key = row.value;
@@ -262,7 +313,7 @@ function renderReview(rows) {
         review.keep.add(key);
       }
       val.classList.toggle("off", !cb.checked);
-      $("apply").disabled = false;
+      markChanged();
     });
     label.append(cb, val, meta);
     list.appendChild(label);
@@ -274,21 +325,20 @@ function renderReview(rows) {
     empty.textContent = "Nothing detected. Add anything that should be hidden below.";
     list.appendChild(empty);
   }
-  $("apply").disabled = true;
 }
 
 function addMissed() {
   const v = $("addTerm").value.trim();
   if (!v) return;
   review.add.add(v);
-  review.keep.delete(v);
+  for (const k of [...review.keep]) if (sameWord(k, v)) review.keep.delete(k);
   $("addTerm").value = "";
-  $("apply").disabled = false;
+  markChanged();
   const label = document.createElement("label");
   const cb = document.createElement("input");
   cb.type = "checkbox";
   cb.checked = true;
-  cb.addEventListener("change", () => { if (!cb.checked) review.add.delete(v); else review.add.add(v); });
+  cb.addEventListener("change", () => { if (!cb.checked) review.add.delete(v); else review.add.add(v); markChanged(); });
   const val = document.createElement("span");
   val.className = "val added";
   val.textContent = v;
@@ -300,10 +350,9 @@ function addMissed() {
 }
 
 async function applyReview() {
-  if (!lastInput) return;
-  if (!lastInput.file) $("input").value = lastInput.text;
-  else file = lastInput.file;
-  await redact();
+  if (!lastInput || busy) return;
+  if ($("addTerm").value.trim()) addMissed(); // typed, but Add wasn't pressed
+  await redact(lastInput); // the item on screen, even if another one is already waiting in step 1
 }
 
 // ---------- PDF preview ----------
@@ -316,7 +365,7 @@ function showPdf(info) {
   $("copyMasked").classList.remove("hidden");
   if (!pdf) {
     $("send").textContent = "Send to chat";
-    $("send").disabled = false;
+    sendOk = true;
     return;
   }
   const warn = $("pdfWarn");
@@ -327,7 +376,7 @@ function showPdf(info) {
   } else {
     warn.classList.add("hidden");
   }
-  $("send").disabled = !pdf.verified;
+  sendOk = !!pdf.verified;
   $("send").textContent = "Send redacted PDF to chat";
   loadPage(1);
 }
@@ -350,12 +399,12 @@ function showDocx(info, textOk) {
       (textOk ? "You can send the text-only version below." : "The text-only version didn't pass its check either, so nothing can be sent.");
     $("docWarn").classList.remove("hidden");
     $("send").textContent = "Send as text";
-    $("send").disabled = !textOk;
+    sendOk = textOk;
     return;
   }
   $("docText").value = docx.preview;
   $("send").textContent = "Send redacted Word file to chat";
-  $("send").disabled = false;
+  sendOk = true;
   const notes = [];
   for (const r of docx.removed) notes.push(`Removed: ${r.what} (${r.name})`);
   if (docx.images) {
@@ -374,6 +423,7 @@ function showDocx(info, textOk) {
 }
 
 async function saveCopy() {
+  if (blocked()) return;
   const doc = docx?.verified ? docx : pdf;
   if (!doc) return;
   try {
@@ -400,6 +450,7 @@ async function loadPage(n) {
 }
 
 async function send(asText = false) {
+  if (blocked()) return;
   const doc = asText ? null : pdf || (docx?.verified ? docx : null);
   const text = doc ? (doc === pdf ? pdfMessage(doc) : docxMessage(doc)) : $("masked").value.trim();
   if (!text) return;
@@ -408,7 +459,9 @@ async function send(asText = false) {
     setMsg("sendMsg", "This version of Claude can't receive messages from the panel. Use Copy and paste it into the chat.", "err");
     return;
   }
-  $("send").disabled = true;
+  busy = true;
+  refreshActions();
+  $("redact").disabled = true;
   try {
     // Claude's reading tool refuses the document until this moment.
     if (doc) await call("mark_document_sent", { doc_id: doc.doc_id });
@@ -424,7 +477,9 @@ async function send(asText = false) {
   } catch (e) {
     setMsg("sendMsg", `Couldn't send: ${e.message}. Use Copy instead.`, "err");
   } finally {
-    $("send").disabled = !!pdf && !pdf.verified;
+    busy = false;
+    updateRedactButton();
+    refreshActions();
   }
 }
 
@@ -473,6 +528,9 @@ async function resetCodebook() {
     await call("reset_codebook");
     review.keep.clear();
     review.add.clear();
+    $("addTerm").value = "";
+    clearResult(); // its placeholders can't be restored any more
+    refreshActions();
     setHeld(0);
     $("restoreStep").open = true; // the confirmation lives in the restore step
     setMsg("restoreMsg", "Forgotten. Placeholders already in the chat can no longer be restored.", "ok");
@@ -493,7 +551,12 @@ function newId() {
 function wire() {
   buildOptions();
   $("input").addEventListener("input", updateRedactButton);
-  $("redact").addEventListener("click", redact);
+  $("redact").addEventListener("click", redactNew);
+  // Changing what to hide after a result is shown needs a new run too.
+  for (const id of ["opts", "terms", "removeImages", "flatten"]) {
+    $(id).addEventListener("input", () => { if (lastInput) markChanged(); });
+  }
+  $("addTerm").addEventListener("input", refreshActions);
   $("send").addEventListener("click", () => send(false));
   $("saveCopy").addEventListener("click", saveCopy);
   $("sendText").addEventListener("click", () => send(true));
@@ -502,7 +565,7 @@ function wire() {
   $("addTerm").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); addMissed(); } });
   $("prevPage").addEventListener("click", () => loadPage(pdf.page - 1));
   $("nextPage").addEventListener("click", () => loadPage(pdf.page + 1));
-  $("copyMasked").addEventListener("click", () => copy($("masked").value, "sendMsg"));
+  $("copyMasked").addEventListener("click", () => { if (!blocked()) copy($("masked").value, "sendMsg"); });
   $("restore").addEventListener("click", restore);
   $("copyRestored").addEventListener("click", () => copy($("restored").value, "restoreMsg"));
   $("reset").addEventListener("click", resetCodebook);

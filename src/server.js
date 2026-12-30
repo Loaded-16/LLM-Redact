@@ -241,7 +241,7 @@ export function createServer(worker) {
           throw new Error("File is larger than 10 MB.");
         }
         u.parts[index] = data;
-        const received = u.parts.filter(Boolean).length;
+        const received = u.parts.filter((p) => p !== undefined).length;
         return {
           content: [{ type: "text", text: `Received part ${index + 1} of ${total}.` }],
           structuredContent: { received, total },
@@ -277,7 +277,7 @@ export function createServer(worker) {
           const u = uploads.get(upload_id);
           uploads.delete(upload_id);
           if (!u) throw new Error("Upload not found or expired. Please add the file again.");
-          if (u.parts.filter(Boolean).length !== u.total) throw new Error("Upload is incomplete. Please add the file again.");
+          if (u.parts.filter((p) => p !== undefined).length !== u.total) throw new Error("Upload is incomplete. Please add the file again.");
           file_b64 = u.parts.join("");
         }
         if (file_b64 && (file_b64.length * 3) / 4 > MAX_FILE_BYTES) {

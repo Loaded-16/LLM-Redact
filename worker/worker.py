@@ -302,9 +302,9 @@ class DocStore:
 
 DOCS = DocStore()
 
-# Values the user unticked in the review step: left visible for the rest of
-# the session (memory only, cleared on "Forget all").
-KEEP = set()
+# Values taken off the codebook because the user unticked them. Nothing new gets
+# their placeholder, but a reply that already uses it can still be restored.
+RETIRED = []
 
 
 def log(msg):
@@ -573,15 +573,13 @@ def detect_and_mask(text, req):
     entities = [e for e in (req.get("entities") or DEFAULT_ENTITIES) if e in ALL_ENTITIES]
     terms = [normalize_text(t).strip() for t in (req.get("custom_terms") or []) if t and normalize_text(t).strip()]
 
-    # Review step: what the user unticked stays visible, what they added is hidden.
-    for v in req.get("keep") or []:
-        if v and v.strip():
-            KEEP.add(_key(v))
-            for bucket in CODEBOOK.values():
-                for known in [k for k in bucket if _key(k) == _key(v)]:
-                    del bucket[known]
-    terms_keys = {_key(t) for t in terms}
-    KEEP.difference_update(terms_keys)  # adding something again overrides an earlier "keep"
+    # Review step: what the user unticked stays visible in this item only (never
+    # in the next one), what they added is hidden.
+    keep = {_key(v) for v in req.get("keep") or [] if v and v.strip()} - {_key(t) for t in terms}
+    for bucket in CODEBOOK.values():
+        tags = {tag for known, tag in bucket.items() if _key(known) in keep}
+        for known in [k for k, tag in bucket.items() if tag in tags]:
+            RETIRED.append({known: bucket.pop(known)})
 
     ad_hoc = []
     if terms:
@@ -616,6 +614,9 @@ def detect_and_mask(text, req):
         # "Rami Haddad" above "Karim Aoun" are two people.
         results = split_at_lines(text, results)
 
+    # GLiNER can take a label ("iban") for the number itself. No digit, no number.
+    results = [r for r in results if r.entity_type not in NUMBER_TYPES or re.search(r"\d", text[r.start:r.end])]
+
     # Label check first: a number right after "Account no" stays hidden even
     # with a currency next to it.
     results = [relabel_account(text, r) for r in results]
@@ -634,11 +635,11 @@ def detect_and_mask(text, req):
         results = propagate_names(text, results, CODEBOOK.get("PERSON", {}).keys())
 
     text = original
-    if KEEP:
-        results = [r for r in results if _key(text[r.start:r.end]) not in KEEP]
+    if keep:
+        results = [r for r in results if _key(text[r.start:r.end]) not in keep]
         # GLiNER also reports "Sara" and "Khoury" on their own: keeping the full
         # name visible covers the pieces inside it, but not a "Khoury" elsewhere.
-        kept = [m.span() for v in KEEP if " " in v
+        kept = [m.span() for v in keep if " " in v
                 for m in re.finditer(r"(?<!\w)" + r"\s+".join(map(re.escape, v.split())) + r"(?!\w)", text, re.I)]
         results = [r for r in results if r.entity_type == "CUSTOM"
                    or not any(a <= r.start and r.end <= b for a, b in kept)]
@@ -727,7 +728,7 @@ def op_restore(req):
     text = req.get("text") or ""
     # When several spellings share a tag ("Rami", "Rami Haddad"), restore the longest.
     reverse = {}
-    for values in CODEBOOK.values():
+    for values in [*CODEBOOK.values(), *RETIRED]:
         for value, tag in values.items():
             if len(value) > len(reverse.get(tag, "")):
                 reverse[tag] = value
@@ -861,7 +862,7 @@ def op_reset(_req):
     from pdf_redact import clear_ocr_cache
 
     CODEBOOK.clear()
-    KEEP.clear()
+    RETIRED.clear()
     DOC_NUMBERS.clear()
     clear_ocr_cache()
     DOCS.clear()

@@ -410,12 +410,18 @@ def main():
     r2 = w.call("redact", text="New code QW-12.", custom_terms=["QW-12"])["result"]
     check("review: placeholder numbers are never reused", re.findall(r"<CUSTOM_\d+>", r2["masked"]) == ["<CUSTOM_2>"] and tags == ["<CUSTOM_1>"], (tags, r2["masked"]))
     r = w.call("redact", text="Later, Sami Market called again.")["result"]
-    check("review: a kept value stays visible in later messages", "Sami Market" in r["masked"] or "Sami" in r["masked"], r["masked"])
+    check("review: a value kept in one item is hidden again in the next", "Sami" not in r["masked"], r["masked"])
+    old = w.call("redact", text="Karim Aoun approved the first memo.")["result"]["masked"]
+    kept = w.call("redact", text="Karim Aoun approved the first memo.", keep=["Karim Aoun"])["result"]["masked"]
+    nxt = w.call("redact", text="Second document: Karim Aoun owes money to Lina Azar.")["result"]["masked"]
+    check("review: an unticked name shows in that item only", "Karim Aoun" in kept and "Karim" not in nxt and "Aoun" not in nxt, (kept, nxt))
+    check("review: a placeholder given out before the untick still restores",
+          w.call("restore", text=old + nxt)["result"]["restored"] == "Karim Aoun approved the first memo.Second document: Karim Aoun owes money to Lina Azar.", (old, nxt))
     r = w.call("redact", text="Ask Sami Market.", custom_terms=[shop])["result"]
     check("review: adding a kept value again hides it", "Sami" not in r["masked"], r["masked"])
     w.call("reset")
     r = w.call("redact", text="Order from Sami Market for Rami Haddad.")["result"]
-    check("review: Forget all clears the kept list", "Rami" not in r["masked"])
+    check("review: Forget all starts clean", "Rami" not in r["masked"])
 
     # --- flatten: the file keeps no text layer ---
     restart_numbers(); wk.op_reset({})
