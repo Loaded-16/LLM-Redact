@@ -86,16 +86,6 @@ async function main() {
   check("open_redactor gives the panel a random id and nothing else new",
     /^panel_[0-9a-f-]{36}$/.test(pid) && Object.keys(open.structuredContent).sort().join() === "instructions,panel_id" && open.structuredContent.instructions === open.content[0].text, open);
   modelVisible.push({ type: "text", text: JSON.stringify(open.structuredContent) });
-  const keepState = await client.callTool({ name: "save_panel_state", arguments: { panel_id: pid, state: '{"input":"Rami Haddad"}' } });
-  const loadState = await client.callTool({ name: "load_panel_state", arguments: { panel_id: pid } });
-  modelVisible.push(...keepState.content, ...loadState.content);
-  check("panel state: comes back to the panel only", loadState.structuredContent.state === '{"input":"Rami Haddad"}' && !JSON.stringify(loadState.content).includes("Rami"), loadState);
-  const wrongId = await client.callTool({ name: "load_panel_state", arguments: { panel_id: "panel_guess" } });
-  check("panel state: another id gets nothing", wrongId.structuredContent.known === false && wrongId.structuredContent.state === null, wrongId);
-  await client.callTool({ name: "reset_codebook", arguments: {} });
-  const goneState = await client.callTool({ name: "load_panel_state", arguments: { panel_id: pid } });
-  check("panel state: Forget all clears it", goneState.structuredContent.state === null, goneState);
-
   // status (waits for spaCy)
   const t0 = Date.now();
   const st = await client.callTool({ name: "redactor_status", arguments: {} });
@@ -220,6 +210,29 @@ async function main() {
   modelVisible.push(...rs.content);
   const after = await client.callTool({ name: "restore_content", arguments: { text: "<PERSON_1>" } });
   check("reset: codebook cleared", JSON.stringify(after.structuredContent?.unresolved) === '["<PERSON_1>"]', after.structuredContent);
+
+  // panel memory and Forget all, in a server of its own so the numbering below isn't affected
+  const c2 = await connect({ REDACTOR_STATE: temp("state2"), REDACTOR_STORE: temp("store2") });
+  const pid2 = (await c2.callTool({ name: "open_redactor", arguments: {} })).structuredContent.panel_id;
+  const ep0 = (await c2.callTool({ name: "redactor_status", arguments: {} })).structuredContent.epoch;
+  const keepState = await c2.callTool({ name: "save_panel_state", arguments: { panel_id: pid2, state: '{"input":"Rami Haddad"}', epoch: ep0 } });
+  const loadState = await c2.callTool({ name: "load_panel_state", arguments: { panel_id: pid2 } });
+  modelVisible.push(...keepState.content, ...loadState.content);
+  check("panel state: comes back to the panel only", loadState.structuredContent.state === '{"input":"Rami Haddad"}' && !JSON.stringify(loadState.content).includes("Rami"), loadState);
+  const wrongId = await c2.callTool({ name: "load_panel_state", arguments: { panel_id: "panel_guess" } });
+  check("panel state: another id gets nothing", wrongId.structuredContent.known === false && wrongId.structuredContent.state === null, wrongId);
+  const running = c2.callTool({ name: "redact_content", arguments: { text: "Rami Haddad called Sara Khoury. ".repeat(400), panel_id: pid2, epoch: ep0 } });
+  await c2.callTool({ name: "reset_codebook", arguments: {} });
+  const cut = await running;
+  modelVisible.push(...cut.content);
+  check("Forget all: a redaction under way in another panel gives nothing back", cut.isError && /Forget all/.test(cut.content[0].text) && !cut.structuredContent.masked, cut);
+  const late = await c2.callTool({ name: "save_panel_state", arguments: { panel_id: pid2, state: '{"input":"Rami Haddad"}', epoch: ep0 } });
+  check("Forget all: a save from before it is refused", late.structuredContent.forgotten === true, late);
+  const held = await c2.callTool({ name: "redactor_status", arguments: {} });
+  check("Forget all: no value stays in the codebook either", held.structuredContent.values_held === 0 && held.structuredContent.epoch !== ep0, held);
+  const goneState = await c2.callTool({ name: "load_panel_state", arguments: { panel_id: pid2 } });
+  check("panel state: Forget all clears it", goneState.structuredContent.state === null, goneState);
+  await c2.close();
 
   // leak check
   const visibleText = JSON.stringify(modelVisible);

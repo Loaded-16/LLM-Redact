@@ -335,12 +335,14 @@ async function main() {
   await g.locator("#pendingMsg").waitFor({ state: "hidden" });
   check("come back: Apply then does what was asked", /^<PERSON_\d+> met Lina Azar about the <CUSTOM_\d+> launch\.$/.test(await val("#masked")), await val("#masked"));
   await g.locator("#masked").fill("shortened by hand");
-  await comeBack(400);
+  await comeBack(); // at once
   check("come back: edits by hand are kept, and still noticed", (await val("#masked")) === "shortened by hand" && (await g.locator("#apply").isDisabled()));
   await openReview();
   await g.locator("#addTerm").fill("met");
   await g.locator("#apply").click();
   check("come back: Apply still asks before dropping those edits", (await val("#masked")) === "shortened by hand" && /discard/.test(await g.locator("#apply").textContent()));
+  await comeBack();
+  check("come back: a word only typed still blocks sending", (await val("#addTerm")) === "met" && await g.locator("#send").isDisabled());
   await g.locator("#input").fill("Second item: Lina Azar owes Karim Aoun.");
   await run();
   check("come back: an earlier untick doesn't reach the next item", !/Lina|Azar|Karim|Aoun/.test(await val("#masked")), await val("#masked"));
@@ -376,10 +378,35 @@ async function main() {
   const p3 = await openPanel("light", other);
   await p3.page.waitForTimeout(500);
   check("come back: a second panel starts empty", (await p3.f.locator("#input").inputValue()) === "" && await p3.f.locator("#reviewStep").isHidden());
+  // "Forget all" in one panel while another still shows a result
+  const forgetIn2 = async () => {
+    await g.locator("#reset").click();
+    await g.locator("#reset").click();
+    await g.locator("#held", { hasText: "0 hidden values" }).waitFor();
+  };
+  const fill3 = async () => {
+    await p3.f.locator("#input").fill("The call with Lina Azar is today.");
+    await p3.f.locator("#redact").click();
+    await p3.f.locator("#redactMsg.ok", { hasText: "Done." }).waitFor();
+    await p3.page.waitForTimeout(400);
+  };
+  const id3 = other.structuredContent.panel_id;
+  const kept3 = async () => (await client.callTool({ name: "load_panel_state", arguments: { panel_id: id3 } })).structuredContent.state;
+  await fill3();
+  check("Forget all: the second panel was kept before", (await kept3())?.includes("Lina Azar"));
+  await forgetIn2();
+  await p3.f.locator("#masked").fill("changed afterwards");
+  await p3.f.locator("#redactMsg.err", { hasText: "another panel" }).waitFor({ timeout: 5000 });
+  check("Forget all: another open panel clears itself and brings nothing back", (await kept3()) === null && await p3.f.locator("#reviewStep").isHidden());
+  await fill3();
+  await forgetIn2();
+  await p3.f.locator("#send").click();
+  await p3.f.locator("#redactMsg.err", { hasText: "another panel" }).waitFor({ timeout: 5000 });
+  check("Forget all: Send in the other panel sends nothing", (await p3.page.evaluate(() => window.hostLog.messages.length)) === 0 && (await kept3()) === null);
+  await fill3();
+  check("Forget all: the other panel works again afterwards", (await kept3())?.includes("Lina Azar") && !(await p3.f.locator("#send").isDisabled()));
   await p3.page.close();
-  await g.locator("#reset").click();
-  await g.locator("#reset").click();
-  await g.locator("#held", { hasText: "0 hidden values" }).waitFor();
+  await forgetIn2();
   await p2.page.waitForTimeout(500);
   const forgotten = await client.callTool({ name: "load_panel_state", arguments: { panel_id: opened.structuredContent.panel_id } });
   check("come back: Forget all leaves nothing to bring back", forgotten.structuredContent.known && forgotten.structuredContent.state === null, forgotten.structuredContent);

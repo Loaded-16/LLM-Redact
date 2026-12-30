@@ -757,7 +757,7 @@ def open_doc(req):
     check, and the user must have pressed Send."""
     doc = DOCS.get(req.get("doc_id"))
     if not doc:
-        raise SafeError("That redacted document is no longer available (copies are kept for 24 hours). Redact the file again.")
+        raise SafeError("That redacted document is no longer available (copies are kept for 24 hours, or until Forget all). Redact the file again.")
     if req.get("require_verified"):
         if not doc["verified"]:
             raise SafeError("This document did not pass the redaction check, so it cannot be read. "

@@ -37609,6 +37609,8 @@ function sweepUploads() {
 }
 var panels = /* @__PURE__ */ new Map();
 var MAX_PANELS = 8;
+var epoch = randomUUID();
+var FORGOTTEN = "Everything was forgotten with Forget all, so this panel was cleared. Redact it again.";
 function openPanel() {
   const id = `panel_${randomUUID()}`;
   panels.set(id, { state: null, file: null });
@@ -37715,12 +37717,15 @@ function createServer(worker) {
         remove_images: external_exports.boolean().optional(),
         flatten: external_exports.boolean().optional(),
         panel_id: external_exports.string().max(64).optional(),
-        reuse_file: external_exports.boolean().optional()
+        reuse_file: external_exports.boolean().optional(),
+        epoch: external_exports.string().max(64).optional()
       },
       _meta: appOnly
     },
-    async ({ text, file_name, file_b64, upload_id, entities, custom_terms, keep, remove_images, flatten, panel_id, reuse_file }) => {
+    async ({ text, file_name, file_b64, upload_id, entities, custom_terms, keep, remove_images, flatten, panel_id, reuse_file, epoch: known }) => {
+      const started = epoch;
       try {
+        if (known && known !== epoch) throw new Error(FORGOTTEN);
         const panel = usePanel(panel_id);
         if (reuse_file) {
           if (!panel?.file) throw new Error("That file is no longer in memory. Please add it again.");
@@ -37748,6 +37753,7 @@ function createServer(worker) {
           remove_images,
           flatten
         });
+        if (started !== epoch) throw new Error(FORGOTTEN);
         return {
           // Short summary only, without the file name (it can hold a name). The masked text and the review list (which
           // holds real values, for the panel only) travel in structuredContent.
@@ -37765,10 +37771,11 @@ function createServer(worker) {
     {
       title: "Remember the panel",
       description: "Panel-only. Keeps what the panel shows in memory, for when the chat is opened again.",
-      inputSchema: { panel_id: external_exports.string().max(64), state: external_exports.string().max(12e6) },
+      inputSchema: { panel_id: external_exports.string().max(64), state: external_exports.string().max(12e6), epoch: external_exports.string().max(64) },
       _meta: appOnly
     },
-    async ({ panel_id, state }) => {
+    async ({ panel_id, state, epoch: known }) => {
+      if (known !== epoch) return { content: [{ type: "text", text: "Not kept." }], structuredContent: { kept: false, forgotten: true } };
       const panel = usePanel(panel_id);
       if (panel) panel.state = state;
       return { content: [{ type: "text", text: "Kept." }], structuredContent: { kept: !!panel } };
@@ -37932,7 +37939,7 @@ ${r2.text}` });
         const stats = await worker.request("stats");
         return {
           content: [{ type: "text", text: "Presidio is ready." }],
-          structuredContent: { ...info, ...stats }
+          structuredContent: { ...info, ...stats, epoch }
         };
       } catch (err) {
         return errorResult(err);
@@ -37950,10 +37957,11 @@ ${r2.text}` });
     },
     async () => {
       try {
+        epoch = randomUUID();
         for (const p2 of panels.values()) p2.state = p2.file = null;
         uploads.clear();
         const result = await worker.request("reset");
-        return { content: [{ type: "text", text: "Codebook cleared." }], structuredContent: result };
+        return { content: [{ type: "text", text: "Codebook cleared." }], structuredContent: { ...result, epoch } };
       } catch (err) {
         return errorResult(err);
       }

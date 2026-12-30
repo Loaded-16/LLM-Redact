@@ -93,6 +93,7 @@ const SETTINGS = ["removeImages", "flatten"];
 let saving = false; // off until the earlier contents are back, so an empty page can't replace them
 let saveTimer = null;
 let lastSaved = "";
+let epoch; // the server's value since the last "Forget all"
 
 function snapshot() {
   return JSON.stringify({
@@ -122,7 +123,37 @@ async function saveState() {
   const state = snapshot();
   if (state === lastSaved) return;
   lastSaved = state;
-  await call("save_panel_state", { panel_id: panelId, state }).catch(() => { lastSaved = ""; });
+  try {
+    const r = await call("save_panel_state", { panel_id: panelId, state, epoch });
+    if (r.forgotten && saving) await forgetHere();
+  } catch {
+    lastSaved = "";
+  }
+}
+
+// "Forget all" was pressed in another panel: clear this one too. Returns true if so.
+async function forgetHere() {
+  const s = await call("redactor_status").catch(() => null);
+  if (!s?.epoch || s.epoch === epoch) return false;
+  epoch = s.epoch;
+  emptyPanel();
+  setHeld(s.values_held ?? 0);
+  setMsg("redactMsg", "Forget all was pressed in another panel, so this one was cleared too.", "err");
+  return true;
+}
+
+function emptyPanel() {
+  clearTimeout(saveTimer);
+  saveTimer = null;
+  review.keep.clear();
+  review.add.clear();
+  $("addTerm").value = "";
+  if (file?.stored) clearFile(); // only the server had it, and it is gone
+  clearResult(); // its placeholders can't be restored any more
+  refreshActions();
+  clearTimeout(saveTimer);
+  saveTimer = null;
+  lastSaved = snapshot(); // nothing goes back into memory until the user changes something
 }
 
 function saveSoon() {
@@ -140,7 +171,7 @@ async function bringBack() {
     /* start empty */
   }
   if (back && !back.known) {
-    setMsg("redactMsg", "This panel starts empty: what it held is no longer in memory. That happens after Claude is restarted.");
+    setMsg("redactMsg", "This panel starts empty: what it held is no longer in memory. That happens after Claude is restarted, or after 8 newer panels.");
   }
   const untouched = !file && !lastInput && !$("input").value;
   if (back?.state && untouched) {
@@ -365,6 +396,7 @@ async function redact(input) {
       flatten: $("flatten").checked,
     };
     if (panelId) args.panel_id = panelId;
+    if (epoch) args.epoch = epoch;
     if (input.file?.stored) {
       args.reuse_file = true;
     } else if (input.file) {
@@ -392,7 +424,7 @@ async function redact(input) {
     refreshHeld();
     $("masked").focus();
   } catch (e) {
-    setMsg("redactMsg", e.message, "err");
+    if (!(await forgetHere())) setMsg("redactMsg", e.message, "err");
   } finally {
     busy = false;
     updateRedactButton();
@@ -614,6 +646,7 @@ async function send(asText = false) {
   refreshActions();
   $("redact").disabled = true;
   try {
+    if (await forgetHere()) return;
     // Claude's reading tool refuses the document until this moment.
     if (doc) await call("mark_document_sent", { doc_id: doc.doc_id });
     const body = doc ? text : SEND_HEADER + text;
@@ -675,21 +708,18 @@ async function resetCodebook() {
   clearTimeout(resetArmed);
   resetArmed = null;
   btn.textContent = "Forget all";
+  const wasSaving = saving;
+  saving = false; // a save on its way must not land after the reset
   try {
-    await call("reset_codebook");
-    review.keep.clear();
-    review.add.clear();
-    $("addTerm").value = "";
-    clearResult(); // its placeholders can't be restored any more
-    refreshActions();
+    ({ epoch } = await call("reset_codebook"));
+    emptyPanel();
     setHeld(0);
     $("restoreStep").open = true; // the confirmation lives in the restore step
-    clearTimeout(saveTimer);
-    saveTimer = null;
-    lastSaved = snapshot(); // nothing goes back into memory until the user changes something
     setMsg("restoreMsg", "Forgotten. Placeholders already in the chat can no longer be restored.", "ok");
   } catch (e) {
     setMsg("restoreMsg", e.message, "err");
+  } finally {
+    saving = wasSaving;
   }
 }
 
@@ -705,6 +735,8 @@ function newId() {
 function wire() {
   buildOptions();
   document.addEventListener("input", saveSoon);
+  // These decide what is safe to send, so the last keystroke counts.
+  for (const id of ["masked", "addTerm"]) $(id).addEventListener("input", saveState);
   document.addEventListener("click", saveSoon);
   addEventListener("pagehide", saveState);
   document.addEventListener("visibilitychange", () => document.hidden && saveState());
@@ -759,6 +791,7 @@ async function init() {
   try {
     const s = await call("redactor_status");
     ready = true;
+    epoch = s.epoch;
     const f = s.features || {};
     const extras = [f.gliner === "on" && "GLiNER", f.arabic === "on" && "Arabic", f.ocr && "OCR"].filter(Boolean);
     setStatus(`Presidio ready · local${extras.length ? " · " + extras.join(" · ") : ""}`, "ok");
